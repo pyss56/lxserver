@@ -565,6 +565,14 @@ declare namespace LX {
      */
     'system.allowUnsafeVM'?: boolean
 
+    // ===== 自定义音源自动更新 =====
+    /** 是否启用自定义音源后台自动更新（默认 true） */
+    'customSourceAutoUpdate.enable'?: boolean
+    /** 自动更新间隔：支持 '30m'、'6h'、'1d' 等字符串或毫秒数（默认 '1d'） */
+    'customSourceAutoUpdate.interval'?: string | number
+    /** 是否跳过已禁用的自定义源（默认 false：禁用源也会被更新以保持最新） */
+    'customSourceAutoUpdate.skipDisabled'?: boolean
+
     // ===== OpenList 备份/同步 =====
     /** 是否启用 OpenList 备份/同步 */
     'openlist.playback.enable'?: boolean

@@ -139,6 +139,11 @@ const config: LX.Config = {
   'cache.namingPattern': 'simple', // 缓存命名规则
   'system.allowUnsafeVM': false, // 是否允许运行 VM 模式自定义源脚本
 
+  // 自定义音源自动更新（后台定时任务，默认开启，每天检查一次）
+  'customSourceAutoUpdate.enable': true,
+  'customSourceAutoUpdate.interval': '1d',
+  'customSourceAutoUpdate.skipDisabled': false,
+
   // ===== OpenList 备份/同步 =====
   'openlist.playback.enable': false, // 本地未命中时允许 Web/Subsonic 使用已登记的 OpenList 文件
   'openlist.enable': false, // 是否启用 OpenList 备份/同步

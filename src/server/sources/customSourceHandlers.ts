@@ -278,8 +278,8 @@ export async function handleUpload(req: IncomingMessage, res: ServerResponse) {
     }
 }
 
-// 辅助函数：支持重定向的下载
-async function downloadScript(targetUrl: string, depth = 0): Promise<string> {
+// 辅助函数：支持重定向的下载（导出供定时任务等后台场景复用）
+export async function downloadScript(targetUrl: string, depth = 0): Promise<string> {
     if (depth > 5) throw new Error('重定向次数过多 (Too many redirects)')
 
     // 远程导入音源脚本属于应用类出站请求：开启 app 代理时走 needle

@@ -4,10 +4,12 @@ import { syncLog } from '@/utils/log4js'
 import { ScheduledTask, TaskExecutionResult } from './types'
 import { createNetworkListTask } from './networkListTask'
 import { createSyncDownloadTask, syncDownloadForAllUsers } from './syncDownloadTask'
+import { createCustomSourceUpdateTask } from './customSourceUpdateTask'
 
 export * from './types'
 export { parseIntervalMs, checkAllUsersNetworkLists } from './networkListTask'
 export { createSyncDownloadTask, syncDownloadForAllUsers }
+export { TASK_ID as CUSTOM_SOURCE_TASK_ID, createCustomSourceUpdateTask, autoUpdateAllCustomSources } from './customSourceUpdateTask'
 
 // 调度器内部状态
 const registeredTasks = new Map<string, ScheduledTask>()
@@ -199,6 +201,10 @@ export const startScheduler = () => {
   // 注册歌曲同步下载任务（从 task/syncDownloadTask.ts 加载）
   const syncDownloadTask = createSyncDownloadTask()
   registerTask(syncDownloadTask)
+
+  // 注册自定义音源自动更新任务（从 task/customSourceUpdateTask.ts 加载）
+  const customSourceUpdateTask = createCustomSourceUpdateTask()
+  registerTask(customSourceUpdateTask)
 
   syncLog.info('[任务调度] 后台任务调度器已启动')
 
