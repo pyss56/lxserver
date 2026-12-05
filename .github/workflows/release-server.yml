@@ -1,0 +1,104 @@
+name: Release server
+
+# 服务器镜像的发版记录。
+#
+# 版本号取自 public/js/config.js —— 与 docker.yml 打镜像 tag 的来源完全一致，
+# 所以 Release 名、镜像 tag（`:2.2.1` / `:latest`）、changelog 段落三者永远对得上。
+#
+# 只在“这个版本还没有 Release”时才创建，重复推送 main 不会产生噪音。
+# 刻意不新建 v* tag：v* 会触发上游的 "Build and Release"（三平台 Electron 构建）。
+# 已有 v<version> tag 就复用它（补上缺失的 Release），没有则用 server-v<version>
+# 命名空间，与桌面端的 v* 互不干扰。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'public/js/config.js'
+      - 'package.json'
+      - 'changelog.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-server-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version
+        id: ver
+        run: |
+          V=$(grep -m1 -o "version:[^,]*" public/js/config.js | sed -E "s/.*'([^']+)'.*/\1/")
+          [ -n "$V" ] || V=$(node -p "require('./package.json').version")
+          V=${V#v}
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "检测到版本：$V"
+
+      - name: Check whether the release already exists
+        id: exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          for TAG in "v$V" "server-v$V"; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "found=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::版本 $V 已有 Release（$TAG），跳过"
+              exit 0
+            fi
+          done
+          echo "found=false" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        if: steps.exists.outputs.found == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/v$V" >/dev/null; then
+            TAG="v$V"
+            TARGET="${GITHUB_SHA}"
+            echo "复用已有 tag：$TAG"
+          else
+            TAG="server-v$V"
+            TARGET="${GITHUB_SHA}"
+            echo "新建独立命名空间 tag：$TAG"
+          fi
+
+          # 镜像坐标 + changelog 对应段落；段落缺失时退回自动生成 notes。
+          SECTION=$(awk '/^## v/ {if (p) exit; p=1} p' changelog.md 2>/dev/null || true)
+          NOTES=$(mktemp)
+          {
+            echo "镜像：\`ghcr.io/${{ github.repository }}:${V}\` / \`:latest\`"
+            echo
+            echo "提交：\`${GITHUB_SHA:0:7}\`"
+            if [ -n "$SECTION" ] && echo "$SECTION" | grep -q "$V"; then
+              echo
+              echo "---"
+              echo
+              echo "$SECTION"
+              GEN=""
+            else
+              GEN="--generate-notes"
+            fi
+          } > "$NOTES"
+
+          # --latest=false：不抢占桌面端 Release 的 “Latest” 标记
+          gh release create "$TAG" \
+            --target "$TARGET" \
+            --title "Server v${V}" \
+            --notes-file "$NOTES" \
+            --latest=false \
+            ${GEN:-}
+          echo "::notice::已创建 Release $TAG"
