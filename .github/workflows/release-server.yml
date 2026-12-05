@@ -76,22 +76,27 @@ jobs:
             echo "新建独立命名空间 tag：$TAG"
           fi
 
-          # 镜像坐标 + changelog 对应段落；段落缺失时退回自动生成 notes。
+          # 镜像坐标 + 变更说明。changelog 的当前版本段落优先，缺失时用上次 tag
+          # 到本次提交的 git log，避免 --notes-file 与 --generate-notes 同时传。
           SECTION=$(awk '/^## v/ {if (p) exit; p=1} p' changelog.md 2>/dev/null || true)
+          if [ -z "$SECTION" ] || ! echo "$SECTION" | grep -q "$V"; then
+            BASE=$(git describe --tags --abbrev=0 2>/dev/null || true)
+            if [ -n "$BASE" ]; then
+              SECTION=$(git log --pretty='- %s (%h)' "${BASE}..${GITHUB_SHA}" | head -40)
+            else
+              SECTION=$(git log --pretty='- %s (%h)' -20 "${GITHUB_SHA}")
+            fi
+          fi
+
           NOTES=$(mktemp)
           {
             echo "镜像：\`ghcr.io/${{ github.repository }}:${V}\` / \`:latest\`"
             echo
             echo "提交：\`${GITHUB_SHA:0:7}\`"
-            if [ -n "$SECTION" ] && echo "$SECTION" | grep -q "$V"; then
-              echo
-              echo "---"
-              echo
-              echo "$SECTION"
-              GEN=""
-            else
-              GEN="--generate-notes"
-            fi
+            echo
+            echo "---"
+            echo
+            echo "$SECTION"
           } > "$NOTES"
 
           # --latest=false：不抢占桌面端 Release 的 “Latest” 标记
@@ -99,6 +104,5 @@ jobs:
             --target "$TARGET" \
             --title "Server v${V}" \
             --notes-file "$NOTES" \
-            --latest=false \
-            ${GEN:-}
+            --latest=false
           echo "::notice::已创建 Release $TAG"
