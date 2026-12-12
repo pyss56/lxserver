@@ -7558,6 +7558,7 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
             'player.path': global.lx.config['player.path'] ?? '/',
             'subsonic.enable': global.lx.config['subsonic.enable'] ?? true,
             'subsonic.path': global.lx.config['subsonic.path'] ?? '/rest',
+            'subsonic.publicBaseUrl': global.lx.config['subsonic.publicBaseUrl'] ?? '',
             'subsonic.standalone': global.lx.config['subsonic.standalone'] ?? false,
             'subsonic.port': global.lx.config['subsonic.port'] ?? 0,
             'subsonic.enableDebug': global.lx.config['subsonic.enableDebug'] ?? false,

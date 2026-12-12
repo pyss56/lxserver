@@ -26,6 +26,7 @@ import { proxyCoverImage } from '@/server/media/coverProxy'
 import { subsonicLog } from '@/utils/log4js'
 import { fetchGenres, fetchRadios, fetchPlaylistsByGenre, fetchRadioSongs, fetchPlaylistSongs, fetchSongsByGenre } from '@/server/utils/discovery'
 import { listRadioStations, getRadioStation, addRadioStation, updateRadioStation, removeRadioStation } from '@/server/music/radioStations'
+import { pickSequentialIndex, commitServed } from '@/server/music/radioCursor'
 import { getLocalTracks, localRatingId, findLocalTrack, localMusic, localSong, localAlbums, localArtists, localFile, localCover, localLyrics, serveLocalTrack, isLocalSong, isLocalEntity, getLocalScanStatus, readLocalState, editLocalState, mergeLocalPlaylist } from '@/server/music/subsonicLocal'
 import { getCustomMusicDir } from '@/server/music/customMusicManager'
 import { checkLyricCache } from '@/server/music/fileCache'
@@ -4092,7 +4093,7 @@ class SubsonicHandler {
     /**
      * 音乐源歌单 → 电台站点：枚举各音源 songList.getList 的公开热门歌单，
      * 每个歌单包装成一个 Internet Radio Station（id=radio_pl_<source>_<plId>），
-     * 播放时由 stream 处理随机取歌单内一首歌（见 handleStream 的 radio_pl_ 分支）。
+     * 播放时由 stream 按歌单顺序逐首下发（游标落在 radioCursor，见 handleStream 的 radio_pl_ 分支）。
      * 结果缓存 10 分钟，避免每次打开电台页都实拉全部音源。
      */
     private async getPlaylistRadioStations(): Promise<any[]> {
@@ -4181,11 +4182,23 @@ class SubsonicHandler {
             // 但协议里客户端会把它当作可直接播放的绝对地址，相对路径在第三方客户端必然失败。
             // 这里按当前访问地址补全（尊重反向代理的 X-Forwarded-Proto）。
             const radioReq = (res as any).req as http.IncomingMessage | undefined
-            const host = radioReq?.headers?.host || ''
             const fwdProto = radioReq?.headers?.['x-forwarded-proto']
             const rawProto = Array.isArray(fwdProto) ? fwdProto[0] : (fwdProto || '')
             const scheme = String(rawProto).split(',')[0].trim()
                 || ((radioReq as any)?.socket?.encrypted ? 'https' : 'http')
+
+            // [修复] 部分反向代理会把 Host 改写成 localhost / 127.0.0.1（宝塔模板常见
+            // proxy_set_header Host localhost;），此时用 Host 拼出来的电台地址客户端根本连不上。
+            // 取值优先级：subsonic.publicBaseUrl(显式配置) → X-Forwarded-Host → X-Real-Host → Host，
+            // 且回环地址一律略过，避免把本机地址推给外部客户端。
+            const pickHostHeader = (v: string | string[] | undefined) =>
+                String((Array.isArray(v) ? v[0] : v) || '').split(',')[0].trim()
+            const isLoopbackHost = (h: string) =>
+                !h || /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|::1)(:\d+)?$/i.test(h)
+            const publicBaseUrl = String((global.lx.config as any)?.['subsonic.publicBaseUrl'] || '').trim().replace(/\/+$/, '')
+            const forwardedHost = [pickHostHeader(radioReq?.headers?.['x-forwarded-host']), pickHostHeader(radioReq?.headers?.['x-real-host']), pickHostHeader(radioReq?.headers?.host)]
+                .find((h) => !isLoopbackHost(h)) || ''
+            const origin = publicBaseUrl || (forwardedHost ? `${scheme}://${forwardedHost}` : '')
 
             // [修复] 客户端播放「网络电台」时，会把 internetRadioStation.streamUrl 当作
             // 可直接播放的音频地址「原样请求」，不会自行附加 Subsonic 凭据；
@@ -4194,8 +4207,8 @@ class SubsonicHandler {
             // 外部地址（用户自建电台）原样返回，不做任何改动。
             const radioUser = params.get('u') || ''
             const absolutize = (u: string) => {
-                if (!u || /^https?:\/\//i.test(u) || !host) return u
-                const abs = `${scheme}://${host}${u.startsWith('/') ? '' : '/'}${u}`
+                if (!u || /^https?:\/\//i.test(u) || !origin) return u
+                const abs = `${origin}${u.startsWith('/') ? '' : '/'}${u}`
                 // 仅对本服自产的 /rest/ 端点签发紧凑短 Token，外部电台地址保持原样
                 if (!u.startsWith('/rest/') || !radioUser) return abs
                 const idMatch = /[?&]id=([^&#]+)/.exec(u)
@@ -6482,7 +6495,7 @@ class SubsonicHandler {
                 return this.sendError(res, 70, 'Radio station not found', format)
             }
 
-            // [新增] 音乐源歌单 → 电台(radio_pl_<source>_<plId>)：随机取歌单内一首歌播放
+            // [新增] 音乐源歌单 → 电台(radio_pl_<source>_<plId>)：按歌单顺序下发（游标见 radioCursor）
             if (id.startsWith('radio_pl_')) {
                 const rest = id.slice('radio_pl_'.length)
                 const us = rest.indexOf('_')
@@ -6505,21 +6518,49 @@ class SubsonicHandler {
                     const detail: any = await (musicSdk as any)[plSource]?.songList?.getListDetail?.(plId, 1)
                     const songs: any[] = detail?.list || []
                     if (songs.length > 0) {
-                        const s = songs[Math.floor(Math.random() * songs.length)]
-                        const songmid = String(s.songmid || s.mid || s.id || s.hash || '')
-                        if (!songmid) return this.sendError(res, 0, 'Playlist radio song missing songmid', format)
-                        const musicInfo: any = {
-                            ...s,
-                            source: s.source || plSource,
-                            songmid,
-                            meta: { ...(s.meta || {}), songId: songmid },
-                        }
-                        const result = await callUserApiGetMusicUrl(plSource as any, musicInfo, quality, username)
-                        const songTitle = `${s.singer || s.artist || 'LX Music'} - ${s.name || s.songname || 'Radio'}`
+                        const songKeys = songs.map((x: any) => String(x.songmid || x.mid || x.id || x.hash || ''))
                         const stationName = detail?.info?.name || `${plSource.toUpperCase()} Radio`
-                        if (result && result.url) {
+                        // 设备维度 = 客户端标识(c=) + 真实来源 IP：手机/电脑各走各的游标，互不抢台
+                        const clientName = String(params.get('c') || '').trim()
+                        const fwdIp = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+                        const deviceId = `${clientName || 'unknown'}|${fwdIp || String(req.socket?.remoteAddress || '')}`
+                        const picked = pickSequentialIndex({ username, stationId: id, deviceId, songKeys })
+
+                        // 单曲解析失败最多顺延 3 首（跳过坏歌继续播，别让客户端以为电台挂了）
+                        const maxTry = Math.min(3, songs.length)
+                        let lastErr = ''
+                        for (let attempt = 0; attempt < maxTry; attempt++) {
+                            const idx = (picked.index + attempt) % songs.length
+                            const s = songs[idx]
+                            const songmid = songKeys[idx]
+                            if (!songmid) {
+                                lastErr = '歌曲缺少 songmid'
+                                continue
+                            }
+                            const musicInfo: any = {
+                                ...s,
+                                source: s.source || plSource,
+                                songmid,
+                                meta: { ...(s.meta || {}), songId: songmid },
+                            }
+                            let result: any = null
+                            try {
+                                result = await callUserApiGetMusicUrl(plSource as any, musicInfo, quality, username)
+                            } catch (err: any) {
+                                // 单首解析抛异常（音源限流/直链无效等）不应中断整个请求，继续顺延下一首
+                                lastErr = `解析异常: ${briefErrorText(err, 80)}`
+                                continue
+                            }
+                            if (!result || !result.url) {
+                                lastErr = '音源未解析出可播放链接'
+                                continue
+                            }
+                            const songTitle = `${s.singer || s.artist || 'LX Music'} - ${s.name || s.songname || 'Radio'}`
+                            commitServed({ username, stationId: id, deviceId, index: idx, total: songs.length, songmid })
+                            subsonicLog.debug(`[Subsonic] radio_pl_ ${id} -> #${idx + 1}/${songs.length} (${picked.retry ? 'retry' : 'next'}) ${songTitle}`)
                             return pipeIcyAudioStream(result.url, songTitle, stationName, req, res)
                         }
+                        if (lastErr) subsonicLog.warn(`[Subsonic] radio_pl_ ${id} 连续 ${maxTry} 首未取到可播放链接: ${lastErr}`)
                     }
                 } catch (err) {
                     subsonicLog.error(`[Subsonic] radio_pl_ ${id} error: ${(err as any)?.message || err}`)

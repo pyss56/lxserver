@@ -550,6 +550,9 @@ if (envParams.SUBSONIC_ENABLE !== undefined) {
 if (envParams.SUBSONIC_PATH !== undefined) {
   global.lx.config['subsonic.path'] = envParams.SUBSONIC_PATH
 }
+if (envParams.SUBSONIC_PUBLIC_BASE_URL) {
+  global.lx.config['subsonic.publicBaseUrl'] = String(envParams.SUBSONIC_PUBLIC_BASE_URL).trim().replace(/\/+$/, '')
+}
 if (envParams.SUBSONIC_PORT !== undefined) {
   const port = parseInt(envParams.SUBSONIC_PORT, 10)
   if (!isNaN(port) && port >= 0) global.lx.config['subsonic.port'] = port
