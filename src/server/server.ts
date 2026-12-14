@@ -10220,7 +10220,7 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
         return
       }
 
-      // 官方网络广播电台配置：所有用户共享，数据仅来自 data/official-radios.json
+      // 管理员维护的共享电台配置：所有用户可见，数据仅来自运行时 data/official-radios.json
       if (pathname === '/api/admin/official-radios' && (req.method === 'GET' || req.method === 'PUT')) {
         if (req.headers['x-frontend-auth'] !== global.lx.config['admin.password']) {
           res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' })
