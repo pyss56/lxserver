@@ -3,9 +3,18 @@ import { buildLyrics } from '../../utils/lrcTool'
 export function normalizeDownloadLyricSong(song: any) {
   const meta = song.meta || {}
   const source = String(song.source || meta.source || '')
-  let songmid = String(song.songmid || song.songId || meta.songmid || meta.songId || song.id || '')
+  let songmid = String(song.songmid || meta.songmid || song.songId || meta.songId || song.id || '')
   if (source && songmid.startsWith(`${source}_`)) songmid = songmid.slice(source.length + 1)
-  const normalized = { ...meta, ...song, source, songmid, id: songmid }
+  const normalized: any = { ...meta, ...song, source, songmid, id: songmid }
+  if (source === 'tx') {
+    const rawSongId = song.songId ?? meta.songId
+    const numericId = Number(rawSongId)
+    if (rawSongId !== undefined && rawSongId !== null && rawSongId !== '' && Number.isSafeInteger(numericId) && numericId > 0) {
+      normalized.songId = numericId
+    } else {
+      delete normalized.songId
+    }
+  }
   for (const key of ['hash', 'interval', 'copyrightId', 'albumId', 'lrcUrl', 'mrcUrl', 'trcUrl']) {
     normalized[key] = song[key] || meta[key] || ''
   }
@@ -23,10 +32,14 @@ export async function resolveSongLyricData(song: any, owner: string, lookup: (so
       return found.exists && (found.content?.lyric || found.content?.lrc)?.trim() ? { ...found.content, _fromLocalCache: true } : null
     } catch { return null }
   }
+  if (!sdk[normalized.source]?.getLyric) {
+    const fallback = local(true)
+    if (fallback) return fallback
+    throw new Error('音源不支持歌词')
+  }
   const cached = local()
   if (cached) return cached
   try {
-    if (!sdk[normalized.source]?.getLyric) throw new Error('音源不支持歌词')
     const request = sdk[normalized.source].getLyric(normalized)
     const result = await (request.promise || request)
     if (!(result?.lyric || result?.lrc)?.trim()) throw new Error('音源未返回歌词')

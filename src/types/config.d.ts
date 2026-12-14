@@ -295,6 +295,16 @@ declare namespace LX {
     'proxy.all.address'?: string
 
     /**
+     * 智能自动代理：开启后优先直连，直连失败时自动切换代理并按域名缓存（默认 true）
+     */
+    'proxy.all.auto'?: boolean
+
+    /**
+     * 智能代理封面：开启后对海外/走代理接口返回的封面自动经服务端代理并缓存（默认 true）
+     */
+    'proxy.cover.auto'?: boolean
+
+    /**
      * 音乐平台(内置音源 SDK)请求是否单独走代理；undefined 表示沿用 proxy.all.*
      */
     'proxy.music.enabled'?: boolean
@@ -339,11 +349,7 @@ declare namespace LX {
      */
     'subsonic.path'?: string
 
-    /**
-     * 对外访问基地址 (如 https://music.example.com，默认空)
-     * 用于电台等必须返回绝对地址的场景；留空则按请求头 X-Forwarded-Host / X-Real-Host / Host 推断。
-     * 反向代理把 Host 改写成 localhost 时，配置该项可确保客户端拿到可连的地址。
-     */
+    /** 对外访问基地址；用于电台绝对地址，留空则按 X-Forwarded-Host / Host 推断 */
     'subsonic.publicBaseUrl'?: string
 
     /**
@@ -487,6 +493,13 @@ declare namespace LX {
     'subsonic.cacheOnPlay'?: boolean
 
     /**
+     * 是否开启 Subsonic 播放加入默认列表权限 (默认 true)
+     * 开启后，用户可在 Web 前端「设置 → 逻辑」中自主开关「Subsonic 播放加入默认列表」（用户侧默认关闭）。
+     * 关闭后，用户前端隐藏该设置，且 Subsonic 播放上报不会自动加入默认列表。
+     */
+    'subsonic.addToDefaultList'?: boolean
+
+    /**
      * Subsonic 下载请求是否保存到服务器 (默认 false)
      * 下载请求的识别是内建能力：标准 /rest/download，以及部分客户端（如 Substreamer）
      * 不走标准下载接口、而用裸 OkHttp 拉 stream（UA=okhttp/x.y.z + Accept-Encoding: gzip）。
@@ -573,11 +586,8 @@ declare namespace LX {
     'system.allowUnsafeVM'?: boolean
 
     // ===== 自定义音源自动更新 =====
-    /** 是否启用自定义音源后台自动更新（默认 true） */
     'customSourceAutoUpdate.enable'?: boolean
-    /** 自动更新间隔：支持 '30m'、'6h'、'1d' 等字符串或毫秒数（默认 '1d'） */
     'customSourceAutoUpdate.interval'?: string | number
-    /** 是否跳过已禁用的自定义源（默认 false：禁用源也会被更新以保持最新） */
     'customSourceAutoUpdate.skipDisabled'?: boolean
 
     // ===== OpenList 备份/同步 =====

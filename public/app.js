@@ -457,6 +457,9 @@ class App {
                 setTimeout(() => {
                     this.showApp();
                     this.loadDashboard();
+                    if (window.LxNotification && window.LxNotification.checkBackendUpdates) {
+                        window.LxNotification.checkBackendUpdates(false);
+                    }
                 }, 260);
             } else {
                 showError('密码错误，请重新输入');
@@ -799,10 +802,10 @@ class App {
                 borderColor: themeColors().series[0],
                 backgroundColor: themeColors().series[0],
                 borderWidth: 2,
-                pointRadius: 2,
-                pointHoverRadius: 5,
-                tension: 0.35,
-                fill: false
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0.38,
+                fill: true
             },
             {
                 label: '本服务 CPU (%)',
@@ -811,10 +814,10 @@ class App {
                 borderColor: themeColors().series[2],
                 backgroundColor: themeColors().series[2],
                 borderWidth: 2,
-                pointRadius: 2,
-                pointHoverRadius: 5,
-                tension: 0.35,
-                fill: false
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0.38,
+                fill: true
             }
         ]);
 
@@ -862,10 +865,10 @@ class App {
                 borderColor: themeColors().series[1],
                 backgroundColor: themeColors().series[1],
                 borderWidth: 2,
-                pointRadius: 2,
-                pointHoverRadius: 5,
-                tension: 0.35,
-                fill: false
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0.38,
+                fill: true
             },
             {
                 label: '本服务内存 (%)',
@@ -874,10 +877,10 @@ class App {
                 borderColor: themeColors().series[3],
                 backgroundColor: themeColors().series[3],
                 borderWidth: 2,
-                pointRadius: 2,
-                pointHoverRadius: 5,
-                tension: 0.35,
-                fill: false
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                tension: 0.38,
+                fill: true
             }
         ]);
 
@@ -939,11 +942,26 @@ class App {
 
         if (!chartInstance) {
             const ctx = canvas.getContext('2d');
+            const makeAreaGrad = (hexColor, alphaTop = 0.16) => {
+                if (!ctx || !hexColor) return hexColor;
+                const m = String(hexColor).trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+                if (!m) return 'transparent';
+                const hex = m[1].length === 3 ? m[1].split('').map(c => c + c).join('') : m[1];
+                const r = parseInt(hex.slice(0, 2), 16), gCol = parseInt(hex.slice(2, 4), 16), b = parseInt(hex.slice(4, 6), 16);
+                const g = ctx.createLinearGradient(0, 0, 0, canvas.parentElement?.clientHeight || 190);
+                g.addColorStop(0, `rgba(${r}, ${gCol}, ${b}, ${alphaTop})`);
+                g.addColorStop(1, `rgba(${r}, ${gCol}, ${b}, 0)`);
+                return g;
+            };
+            const styledDatasets = datasets.map((ds, i) => ({
+                ...ds,
+                backgroundColor: ds.fill ? makeAreaGrad(ds.borderColor, i === 0 ? 0.16 : 0.08) : ds.backgroundColor
+            }));
             chartInstance = new Chart(ctx, {
                 type: 'line',
                 data: {
                     labels: [...labels],
-                    datasets: datasets
+                    datasets: styledDatasets
                 },
                 options: {
                     responsive: true,
@@ -976,9 +994,9 @@ class App {
                     scales: {
                         x: {
                             display: true,
+                            border: { display: false },
                             grid: {
-                                color: themeColors().grid,
-                                drawBorder: false
+                                display: false
                             },
                             ticks: {
                                 color: themeColors().tick,
@@ -991,9 +1009,10 @@ class App {
                             display: true,
                             suggestedMin: 0,
                             suggestedMax: suggestedMax,
+                            border: { display: false, dash: [3, 3] },
                             grid: {
                                 color: themeColors().grid,
-                                drawBorder: false
+                                tickLength: 0
                             },
                             ticks: {
                                 color: themeColors().tick,
@@ -1100,13 +1119,19 @@ class App {
                 ${this.allUsers.map(user => {
             const isPublic = user.name === '_open';
             const displayName = isPublic ? '公开用户 (_open)' : this.escapeHtml(user.name);
-            const roleText = isPublic ? '公共数据与歌单' : '用户数据';
+            const roleText = isPublic ? '公共数据与歌单' : (type === 'data' ? '个人歌单与评分数据' : '个人快照与备份');
             const avatarHtml = isPublic ? '🌐' : this.escapeHtml(user.name.charAt(0).toUpperCase());
+            const avatarStyle = isPublic ? '' : `style="background: ${stringToColor(user.name)};"`;
             return `
                     <div class="user-select-card" onclick="app.selectUser('${type}', '${this.escapeHtml(user.name)}')">
-                        <div class="avatar${isPublic ? ' avatar-public' : ''}">${avatarHtml}</div>
-                        <div class="name">${displayName}</div>
-                        <div class="role">${roleText}</div>
+                        <div class="avatar${isPublic ? ' avatar-public' : ''}" ${avatarStyle}>${avatarHtml}</div>
+                        <div class="user-select-meta">
+                            <div class="name">${displayName}</div>
+                            <div class="role">${roleText}</div>
+                        </div>
+                        <svg class="user-select-arrow" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+                            <polyline points="9 18 15 12 9 6"></polyline>
+                        </svg>
                     </div>
                 `}).join('')}
             </div>
@@ -1249,9 +1274,16 @@ class App {
     }
     renderUsers() {
         const container = document.getElementById('users-list');
+        const totalEl = document.getElementById('users-stat-total');
+        const onlineEl = document.getElementById('users-stat-online');
+        const activeEl = document.getElementById('users-stat-active');
+        if (totalEl) totalEl.textContent = String(this.users.length);
+        if (onlineEl) onlineEl.textContent = String(this.users.filter(u => u.online).length);
+        if (activeEl) activeEl.textContent = String(this.users.filter(u => !u.disabled).length);
+
         if (!this.users.length) {
             container.innerHTML = `
-                <div class="glass" style="padding: 3rem; text-align: center; width: 100%;">
+                <div style="padding: 3rem; text-align: center; width: 100%;">
                     <p class="tone-secondary">暂无用户，点击上方按钮添加用户</p>
                 </div>
             `;
@@ -1259,37 +1291,48 @@ class App {
         }
 
         container.innerHTML = this.users.map((user, index) => `
-            <div class="user-row glass">
+            <div class="user-row">
                 <div class="col-checkbox">
                     <input type="checkbox" class="user-checkbox" data-index="${index}" onchange="app.updateUserBatchBtn()">
                 </div>
                 <div class="col-name">
-                    <span class="user-online-dot ${user.online ? 'online' : 'offline'}" title="${user.online ? `同步连接：在线 (${user.onlineDevices} 台设备)` : '同步连接：离线'}"></span>
-                    <div class="user-avatar" style="background-color: ${stringToColor(user.name)}">
-                        <span>${this.escapeHtml(user.name.charAt(0).toUpperCase())}</span>
+                    <div class="user-avatar-wrap">
+                        <div class="user-avatar" style="background-color: ${stringToColor(user.name)}">
+                            <span>${this.escapeHtml(user.name.charAt(0).toUpperCase())}</span>
+                        </div>
+                        <span class="user-online-dot ${user.online ? 'online' : 'offline'}" title="${user.online ? `同步连接：在线 (${user.onlineDevices} 台设备)` : '同步连接：离线'}"></span>
                     </div>
-                    <span class="user-name-text">${this.escapeHtml(user.name)}</span>
-                    <button class="btn-icon" onclick="app.showRenameUserModal(${index})" title="重命名用户" style="margin-left: 8px;">
-                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
-                            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
-                            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
-                        </svg>
-                    </button>
+                    <div class="user-name-meta">
+                        <div class="user-name-line">
+                            <span class="user-name-text">${this.escapeHtml(user.name)}</span>
+                            <button class="btn-icon user-inline-btn" onclick="app.showRenameUserModal(${index})" title="重命名用户">
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                                    <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+                                    <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+                                </svg>
+                            </button>
+                        </div>
+                        <span class="user-sub-meta">${user.online ? `在线 · ${user.onlineDevices || 1} 台设备` : '当前离线'}</span>
+                    </div>
                 </div>
                 <div class="col-password">
-                    <span class="password-text" id="pwd-text-${index}">******</span>
-                    <button class="btn-icon" onclick="app.togglePasswordVisibility(${index})" title="显示/隐藏">
-                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-                            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
-                            <circle cx="12" cy="12" r="3"/>
-                        </svg>
-                    </button>
-                    <button class="btn-icon" onclick="app.showEditPasswordModal(${index})" title="修改密码">
-                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-                            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
-                            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
-                        </svg>
-                    </button>
+                    <div class="user-password-pill">
+                        <span class="password-text" id="pwd-text-${index}">******</span>
+                        <div class="user-password-btns">
+                            <button class="btn-icon" onclick="app.togglePasswordVisibility(${index})" title="显示/隐藏">
+                                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+                                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+                                    <circle cx="12" cy="12" r="3"/>
+                                </svg>
+                            </button>
+                            <button class="btn-icon" onclick="app.showEditPasswordModal(${index})" title="修改密码">
+                                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+                                    <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+                                    <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>
+                                </svg>
+                            </button>
+                        </div>
+                    </div>
                 </div>
                 <div class="col-status">
                     <span class="status-badge ${user.disabled ? 'disabled' : 'active'}">${user.disabled ? '已禁用' : '活跃'}</span>
@@ -2441,6 +2484,7 @@ class App {
 
         document.getElementById('data-content').innerHTML = content;
         applyMarqueeChecks();
+        this.initCustomSelects();
     }
 
     viewPlaylistDetails(index) {
@@ -2477,33 +2521,35 @@ class App {
 
         if (playlist.list && playlist.list.length) {
             content += `
-                <div class="search-sort-bar">
-                    <div class="search-box">
-                        <input type="text" id="song-search" placeholder="搜索歌曲、歌手..." oninput="app.filterSongs()">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
-                        </svg>
+                <div class="playlist-toolbar">
+                    <div class="search-sort-bar">
+                        <div class="search-box">
+                            <input type="text" id="song-search" placeholder="搜索歌曲、歌手..." oninput="app.filterSongs()">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/>
+                            </svg>
+                        </div>
+                        <select id="song-sort" onchange="app.sortSongs()" class="sort-select">
+                            <option value="">默认排序</option>
+                            <option value="name-asc">歌曲名 ↑</option>
+                            <option value="name-desc">歌曲名 ↓</option>
+                            <option value="artist-asc">歌手 ↑</option>
+                            <option value="artist-desc">歌手 ↓</option>
+                        </select>
                     </div>
-                    <select id="song-sort" onchange="app.sortSongs()" class="sort-select">
-                        <option value="">默认排序</option>
-                        <option value="name-asc">歌曲名 ↑</option>
-                        <option value="name-desc">歌曲名 ↓</option>
-                        <option value="artist-asc">歌手 ↑</option>
-                        <option value="artist-desc">歌手 ↓</option>
-                    </select>
-                </div>
-                <div class="batch-actions">
-                    <div class="batch-select-btns">
-                        <button onclick="app.selectAllSongs()" class="btn-batch">全选</button>
-                        <button onclick="app.invertSelection()" class="btn-batch">反选</button>
-                        <button onclick="app.clearSelection()" class="btn-batch">清空</button>
+                    <div class="batch-actions">
+                        <div class="batch-select-btns">
+                            <button onclick="app.selectAllSongs()" class="btn-batch">全选</button>
+                            <button onclick="app.invertSelection()" class="btn-batch">反选</button>
+                            <button onclick="app.clearSelection()" class="btn-batch">清空</button>
+                        </div>
+                        <button onclick="app.batchDeleteSongs()" class="btn-batch-delete" id="batch-delete-btn" disabled>
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+                            </svg>
+                            批量删除 (<span id="selected-count">0</span>)
+                        </button>
                     </div>
-                    <button onclick="app.batchDeleteSongs()" class="btn-batch-delete" id="batch-delete-btn" disabled>
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
-                        </svg>
-                        批量删除 (<span id="selected-count">0</span>)
-                    </button>
                 </div>
             `;
             content += '<div class="songs-table">';
@@ -2545,6 +2591,7 @@ class App {
         }
 
         document.getElementById('data-content').innerHTML = content;
+        this.initCustomSelects();
     }
 
     async deletePlaylist(index) {
@@ -2655,7 +2702,6 @@ class App {
                     <div class="song-col-index">#</div>
                     <div class="song-col-name">歌曲</div>
                     <div class="song-col-artist">歌手</div>
-                    <div class="song-col-source">来源</div>
                     <div class="song-col-actions">操作</div>
                 </div>
             `;
@@ -2950,6 +2996,7 @@ class App {
         }
 
         document.getElementById('data-content').innerHTML = content;
+        this.initCustomSelects();
     }
 
     async loadConfig() {
@@ -2970,6 +3017,12 @@ class App {
             if (form.elements['proxy.header']) form.elements['proxy.header'].value = config['proxy.header'] || '';
             if (form.elements['proxy.all.enabled']) {
                 form.elements['proxy.all.enabled'].checked = config['proxy.all.enabled'] || false;
+            }
+            if (form.elements['proxy.all.auto']) {
+                form.elements['proxy.all.auto'].checked = config['proxy.all.auto'] !== false;
+            }
+            if (form.elements['proxy.cover.auto']) {
+                form.elements['proxy.cover.auto'].checked = config['proxy.cover.auto'] !== false;
             }
             if (form.elements['proxy.all.address']) {
                 form.elements['proxy.all.address'].value = config['proxy.all.address'] || '';
@@ -3025,6 +3078,9 @@ class App {
             }
             if (form.elements['cache.unplayedMaxAgeDays']) {
                 form.elements['cache.unplayedMaxAgeDays'].value = config['cache.unplayedMaxAgeDays'] ?? 7;
+            }
+            if (form.elements['cache.namingPattern']) {
+                form.elements['cache.namingPattern'].value = config['cache.namingPattern'] || 'simple';
             }
             if (form.elements['system.allowUnsafeVM']) {
                 form.elements['system.allowUnsafeVM'].checked = config['system.allowUnsafeVM'] === true;
@@ -3426,6 +3482,34 @@ class App {
         }
     }
 
+    switchConfigSection(section = 'all') {
+        const view = document.getElementById('view-config');
+        if (!view) return;
+        view.querySelectorAll('.subsonic-nav-btn').forEach(btn => {
+            const active = btn.getAttribute('data-config-tab') === section;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        view.querySelectorAll('.config-section-card').forEach(card => {
+            const match = section === 'all' || card.getAttribute('data-config-section') === section;
+            card.classList.toggle('subsonic-section-hidden', !match);
+        });
+    }
+
+    switchSubsonicSection(section = 'all') {
+        const view = document.getElementById('view-subsonic');
+        if (!view) return;
+        view.querySelectorAll('.subsonic-nav-btn').forEach(btn => {
+            const active = btn.getAttribute('data-subsonic-tab') === section;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        view.querySelectorAll('.subsonic-section-card').forEach(card => {
+            const match = section === 'all' || card.getAttribute('data-subsonic-section') === section;
+            card.classList.toggle('subsonic-section-hidden', !match);
+        });
+    }
+
     toggleHelp(el) {
         const text = el.getAttribute('data-help') || ''
         const existing = document.querySelector('.help-pop')
@@ -3443,7 +3527,10 @@ class App {
         pop.style.top = (window.scrollY + r.bottom + 6) + 'px'
         pop.style.left = (window.scrollX + r.left) + 'px'
         const pr = pop.getBoundingClientRect()
-        if (pr.right > window.innerWidth - 8) pop.style.left = (window.scrollX + r.left - pr.width + r.width) + 'px'
+        if (pr.right > window.innerWidth - 8) {
+            const clampedLeft = Math.max(8, window.innerWidth - pr.width - 8)
+            pop.style.left = (window.scrollX + clampedLeft) + 'px'
+        }
         if (pr.bottom > window.innerHeight - 8) pop.style.top = (window.scrollY + r.top - pr.height - 6) + 'px'
         setTimeout(() => {
             const onDocClick = (e) => {
@@ -3451,6 +3538,174 @@ class App {
             }
             document.addEventListener('click', onDocClick)
         }, 0)
+    }
+
+    async loadOfficialRadiosConfig() {
+        const listEl = document.getElementById('or-list');
+        if (!listEl) return;
+
+        const authHeader = () => ({ 'x-frontend-auth': this.password || '' });
+        const showStatus = (ok, text) => {
+            const s = document.getElementById('or-status');
+            if (!s) return;
+            s.textContent = text;
+            s.classList.remove('hidden', 'ok', 'err');
+            s.classList.add(ok ? 'ok' : 'err');
+            clearTimeout(this._radioStatusTimer);
+            this._radioStatusTimer = setTimeout(() => s.classList.add('hidden'), 2500);
+        };
+        const state = { store: { version: 1, stations: [] }, filter: '' };
+        const genId = () => 'radio_off_' + Math.random().toString(36).slice(2, 18);
+        const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+
+        const renderList = () => {
+            const all = state.store.stations || [];
+            const search = state.filter.trim().toLowerCase();
+            const visible = all.filter(s => !search || String(s.name).toLowerCase().includes(search) || String(s.group || '').toLowerCase().includes(search));
+            const countEl = document.getElementById('or-count');
+            if (countEl) countEl.textContent = `${visible.length} / ${all.length} 路`;
+            const meta = document.getElementById('or-meta');
+            if (meta) {
+                const groups = [...new Set(all.map(s => s.group).filter(Boolean))].length;
+                meta.innerHTML = `<span class="chip">分组 ${groups}</span><span class="chip">updated ${esc(state.store.updatedAt || '-')}</span>`;
+            }
+            if (!visible.length) {
+                listEl.innerHTML = '<div style="padding:30px;color:#888;text-align:center;">暂无电台。可点「添加」，或「批量导入」JSON。</div>';
+                return;
+            }
+            listEl.innerHTML = `
+                <div class="or-header">
+                    <div class="or-cell or-cell-name">名称</div>
+                    <div class="or-cell or-cell-url">流地址 (m3u8 / http音频流)</div>
+                    <div class="or-cell or-cell-group">分组</div>
+                    <div class="or-cell or-cell-id">ID</div>
+                    <div class="or-cell or-cell-actions">操作</div>
+                </div>
+                ${visible.map(s => {
+                    const idx = all.indexOf(s);
+                    return `<div class="or-row" data-idx="${idx}">
+                        <div class="or-cell or-cell-name"><input class="or-input or-input-name" value="${esc(s.name)}" placeholder="电台名称"></div>
+                        <div class="or-cell or-cell-url"><input class="or-input or-input-url" value="${esc(s.streamUrl)}" placeholder="https://.../playlist.m3u8"></div>
+                        <div class="or-cell or-cell-group"><input class="or-input or-input-group" value="${esc(s.group)}" placeholder="分组/省市"></div>
+                        <div class="or-cell or-cell-id"><input class="or-input or-input-id" value="${esc(s.id)}" readonly></div>
+                        <div class="or-cell or-cell-actions">
+                            <button class="btn-secondary btn-sm or-btn-up" title="上移">↑</button>
+                            <button class="btn-secondary btn-sm or-btn-down" title="下移">↓</button>
+                            <button class="btn-secondary btn-sm or-btn-test" title="在新窗口打开流地址">▶</button>
+                            <button class="btn-secondary btn-sm or-btn-del" title="删除" style="color:#e55;">✕</button>
+                        </div>
+                    </div>`;
+                }).join('')}`;
+
+            listEl.querySelectorAll('.or-row').forEach(row => {
+                const idx = Number(row.dataset.idx);
+                const station = all[idx];
+                row.querySelector('.or-input-name').addEventListener('input', e => { station.name = e.target.value; });
+                row.querySelector('.or-input-url').addEventListener('input', e => { station.streamUrl = e.target.value; });
+                row.querySelector('.or-input-group').addEventListener('input', e => { station.group = e.target.value; });
+                row.querySelector('.or-btn-del').addEventListener('click', () => { all.splice(idx, 1); renderList(); });
+                row.querySelector('.or-btn-up').addEventListener('click', () => {
+                    if (idx > 0) { [all[idx - 1], all[idx]] = [all[idx], all[idx - 1]]; renderList(); }
+                });
+                row.querySelector('.or-btn-down').addEventListener('click', () => {
+                    if (idx < all.length - 1) { [all[idx + 1], all[idx]] = [all[idx], all[idx + 1]]; renderList(); }
+                });
+                row.querySelector('.or-btn-test').addEventListener('click', () => {
+                    if (station.streamUrl) window.open(station.streamUrl, '_blank', 'noopener');
+                    else showStatus(false, '请先填写流地址');
+                });
+            });
+        };
+
+        const load = async () => {
+            try {
+                const res = await fetch('/api/admin/official-radios', { headers: authHeader() });
+                if (res.status === 401) throw new Error('401 未授权，请重新登录后台');
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                state.store = await res.json();
+                if (!Array.isArray(state.store.stations)) state.store.stations = [];
+                renderList();
+            } catch (err) { showStatus(false, '加载失败: ' + err.message); }
+        };
+
+        const save = async () => {
+            const stations = state.store.stations || [];
+            const ids = new Set();
+            for (const s of stations) {
+                s.name = String(s.name || '').trim();
+                s.streamUrl = String(s.streamUrl || '').trim();
+                s.group = String(s.group || '').trim();
+                if (!s.name || !s.streamUrl) return showStatus(false, '每路电台必须有名称和流地址');
+                if (!/^https?:\/\//i.test(s.streamUrl)) return showStatus(false, `「${s.name}」流地址必须是 http(s)://`);
+                if (!s.id) s.id = genId();
+                if (ids.has(s.id)) return showStatus(false, `ID 重复: ${s.id}`);
+                ids.add(s.id);
+            }
+            try {
+                const res = await fetch('/api/admin/official-radios', {
+                    method: 'PUT',
+                    headers: { ...authHeader(), 'Content-Type': 'application/json' },
+                    body: JSON.stringify(state.store),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (res.status === 401) throw new Error('401 未授权，请重新登录后台');
+                if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+                showStatus(true, `已保存 ${data.count} 路`);
+                await load();
+            } catch (err) { showStatus(false, '保存失败: ' + err.message); }
+        };
+
+        if (!listEl.dataset.bound) {
+            listEl.dataset.bound = '1';
+            document.getElementById('or-btn-add')?.addEventListener('click', () => {
+                state.store.stations.push({ id: genId(), name: '', streamUrl: '', group: '', homepageUrl: '', coverArt: '' });
+                state.filter = '';
+                const search = document.getElementById('or-search');
+                if (search) search.value = '';
+                renderList();
+                const rows = listEl.querySelectorAll('.or-row');
+                rows[rows.length - 1]?.querySelector('.or-input-name')?.focus();
+            });
+            document.getElementById('or-btn-save')?.addEventListener('click', save);
+            document.getElementById('or-btn-reload')?.addEventListener('click', load);
+            document.getElementById('or-btn-export')?.addEventListener('click', () => {
+                const blob = new Blob([JSON.stringify(state.store, null, 2)], { type: 'application/json' });
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = `official-radios-${new Date().toISOString().slice(0, 10)}.json`;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+            });
+            document.getElementById('or-btn-import')?.addEventListener('click', () => {
+                const input = document.getElementById('or-file-input');
+                input.value = '';
+                input.onchange = () => {
+                    const file = input.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                        try {
+                            const parsed = JSON.parse(String(reader.result));
+                            if (!parsed || !Array.isArray(parsed.stations)) throw new Error('缺少 stations 数组');
+                            if (!confirm(`将用导入的 ${parsed.stations.length} 路电台覆盖当前 ${state.store.stations.length} 路。导入后还需点「保存」才会写入服务器，继续？`)) return;
+                            state.store = { version: parsed.version ?? 1, source: parsed.source || '', updatedAt: '', stations: parsed.stations };
+                            state.filter = '';
+                            const search = document.getElementById('or-search');
+                            if (search) search.value = '';
+                            renderList();
+                            showStatus(true, `已载入 ${parsed.stations.length} 路，确认后请点保存`);
+                        } catch (err) { showStatus(false, '导入失败: ' + err.message); }
+                    };
+                    reader.readAsText(file);
+                };
+                input.click();
+            });
+            document.getElementById('or-search')?.addEventListener('input', e => {
+                state.filter = e.target.value;
+                renderList();
+            });
+        }
+        await load();
     }
 
     async saveConfig(silent = false) {
@@ -3494,6 +3749,8 @@ class App {
             'proxy.enabled': formData.get('proxy.enabled') === 'on',
             'proxy.header': formData.get('proxy.header'),
             'proxy.all.enabled': formData.get('proxy.all.enabled') === 'on',
+            'proxy.all.auto': formData.get('proxy.all.auto') === 'on',
+            'proxy.cover.auto': formData.get('proxy.cover.auto') === 'on',
             'proxy.all.address': formData.get('proxy.all.address'),
             ...(() => {
                 const out = {};
@@ -3519,6 +3776,7 @@ class App {
             'user.cacheSizeLimit': parseInt(formData.get('user.cacheSizeLimit')) || 2000,
             ...(Number.isFinite(parsedMaxAge) ? { 'cache.maxAgeDays': Math.max(0, parsedMaxAge) } : {}),
             ...(Number.isFinite(parsedUnplayedMaxAge) ? { 'cache.unplayedMaxAgeDays': Math.max(0, parsedUnplayedMaxAge) } : {}),
+            ...(formData.get('cache.namingPattern') ? { 'cache.namingPattern': formData.get('cache.namingPattern') } : {}),
             'admin.password': formData.get('admin.password'),
             'player.name': (formData.get('player.name') || '').trim() || 'LX Music Web',
             'player.enableAuth': formData.get('player.enableAuth') === 'on',
@@ -3593,211 +3851,6 @@ class App {
             if (!silent) showError('配置保存失败: ' + err.message);
             throw err;
         }
-    }
-
-
-    async loadOfficialRadiosConfig() {
-        const listEl = document.getElementById('or-list');
-        if (!listEl) return;
-
-        // 修复 401：lxserver 用 this.password（localStorage lx_auth），不是 this.adminPassword
-        const authHeader = () => ({ 'x-frontend-auth': this.password || '' });
-        const showStatus = (ok, text) => {
-            const s = document.getElementById('or-status');
-            if (!s) return;
-            s.textContent = text;
-            s.classList.remove('hidden', 'ok', 'err');
-            s.classList.add(ok ? 'ok' : 'err');
-            clearTimeout(this._radioStatusTimer);
-            this._radioStatusTimer = setTimeout(() => s.classList.add('hidden'), 2500);
-        };
-
-        const state = { store: null, filter: '' };
-
-        const genId = () => 'radio_offusr_' + Math.random().toString(36).slice(2, 18);
-
-        const renderList = () => {
-            const search = state.filter.trim().toLowerCase();
-            const stations = (state.store?.stations || []).filter(s =>
-                !search || s.name.toLowerCase().includes(search) || (s.group || '').toLowerCase().includes(search)
-            );
-            const countEl = document.getElementById('or-count');
-            if (countEl) countEl.textContent = `${stations.length} / ${state.store?.stations?.length || 0} 路`;
-            const meta = document.getElementById('or-meta');
-            if (meta && state.store) {
-                const groups = [...new Set((state.store.stations || []).map(s => s.group).filter(Boolean))].length;
-                meta.innerHTML = `<span class="chip">分组 ${groups}</span><span class="chip">updated ${state.store.updatedAt || '-'}</span>`;
-            }
-
-            if (stations.length === 0) {
-                listEl.innerHTML = `<div style="padding:30px;color:#888;text-align:center;">没有匹配的电台，点右上角「＋ 添加」或「批量导入」</div>`;
-                return;
-            }
-
-            const rows = stations.map((s, idx) => {
-                const realIdx = state.store.stations.indexOf(s);
-                return `
-                <div class="or-row" data-idx="${realIdx}">
-                    <div class="or-cell or-cell-name">
-                        <input type="text" class="or-input or-input-name" value="${(s.name || '').replace(/"/g, '&quot;')}" placeholder="电台名称">
-                    </div>
-                    <div class="or-cell or-cell-url">
-                        <input type="text" class="or-input or-input-url" value="${(s.streamUrl || '').replace(/"/g, '&quot;')}" placeholder="https://...playlist.m3u8">
-                    </div>
-                    <div class="or-cell or-cell-group">
-                        <input type="text" class="or-input or-input-group" value="${(s.group || '').replace(/"/g, '&quot;')}" placeholder="分组/省市">
-                    </div>
-                    <div class="or-cell or-cell-id">
-                        <input type="text" class="or-input or-input-id" value="${(s.id || '').replace(/"/g, '&quot;')}" placeholder="id" readonly>
-                    </div>
-                    <div class="or-cell or-cell-actions">
-                        <button class="btn-secondary btn-sm or-btn-up" title="上移">↑</button>
-                        <button class="btn-secondary btn-sm or-btn-down" title="下移">↓</button>
-                        <button class="btn-secondary btn-sm or-btn-test" title="测试播放">▶</button>
-                        <button class="btn-secondary btn-sm or-btn-del" title="删除" style="color:#e55;">✕</button>
-                    </div>
-                </div>`;
-            }).join('');
-            listEl.innerHTML = `
-                <div class="or-header">
-                    <div class="or-cell or-cell-name">名称</div>
-                    <div class="or-cell or-cell-url">流地址 (m3u8)</div>
-                    <div class="or-cell or-cell-group">分组</div>
-                    <div class="or-cell or-cell-id">ID</div>
-                    <div class="or-cell or-cell-actions">操作</div>
-                </div>${rows}
-            `;
-
-            // 绑定行内编辑事件
-            listEl.querySelectorAll('.or-row').forEach(row => {
-                const idx = parseInt(row.dataset.idx, 10);
-                const bindInput = (cls, field) => {
-                    row.querySelector(`.${cls}`)?.addEventListener('input', e => {
-                        state.store.stations[idx][field] = e.target.value;
-                    });
-                };
-                bindInput('or-input-name', 'name');
-                bindInput('or-input-url', 'streamUrl');
-                bindInput('or-input-group', 'group');
-
-                row.querySelector('.or-btn-del')?.addEventListener('click', () => {
-                    state.store.stations.splice(idx, 1);
-                    renderList();
-                });
-                row.querySelector('.or-btn-up')?.addEventListener('click', () => {
-                    if (idx > 0) {
-                        [state.store.stations[idx - 1], state.store.stations[idx]] = [state.store.stations[idx], state.store.stations[idx - 1]];
-                        renderList();
-                    }
-                });
-                row.querySelector('.or-btn-down')?.addEventListener('click', () => {
-                    if (idx < state.store.stations.length - 1) {
-                        [state.store.stations[idx + 1], state.store.stations[idx]] = [state.store.stations[idx], state.store.stations[idx + 1]];
-                        renderList();
-                    }
-                });
-                row.querySelector('.or-btn-test')?.addEventListener('click', () => {
-                    const url = state.store.stations[idx].streamUrl;
-                    if (!url) return showStatus(false, '没有流地址');
-                    window.open(url, '_blank');
-                });
-            });
-        };
-
-        const load = async () => {
-            try {
-                const res = await fetch('/api/admin/official-radios', { headers: authHeader() });
-                if (res.status === 401) { showStatus(false, '未授权，请先登录 Admin'); return; }
-                if (!res.ok) throw new Error(`${res.status}`);
-                state.store = await res.json();
-                renderList();
-                showStatus(true, '已加载');
-            } catch (err) {
-                showStatus(false, '加载失败: ' + err.message);
-            }
-        };
-
-        const save = async () => {
-            if (!state.store) return showStatus(false, '请先加载');
-            // 校验
-            for (const s of state.store.stations) {
-                if (!s.name || !s.streamUrl) return showStatus(false, '每路电台必须有 name 和 streamUrl');
-                if (!s.id) s.id = genId();
-            }
-            try {
-                const res = await fetch('/api/admin/official-radios', {
-                    method: 'PUT',
-                    headers: { ...authHeader(), 'Content-Type': 'application/json' },
-                    body: JSON.stringify(state.store),
-                });
-                if (res.status === 401) { showStatus(false, '未授权，请重新登录'); return; }
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(data.error || res.status);
-                showStatus(true, `已保存 ${data.count} 路`);
-                await load(); // 重新拉取拿 updatedAt
-            } catch (err) { showStatus(false, '保存失败: ' + err.message); }
-        };
-
-        const addStation = () => {
-            state.store.stations.push({
-                id: genId(), name: '新电台', streamUrl: '', group: '', homepageUrl: '', coverArt: '',
-            });
-            renderList();
-            // 自动聚焦最后一行的 url 输入
-            const rows = listEl.querySelectorAll('.or-row');
-            const last = rows[rows.length - 1];
-            last?.querySelector('.or-input-url')?.focus();
-        };
-
-        const doExport = () => {
-            if (!state.store) return showStatus(false, '请先加载');
-            const blob = new Blob([JSON.stringify(state.store, null, 2)], { type: 'application/json' });
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = `official-radios-${new Date().toISOString().slice(0, 10)}.json`;
-            a.click();
-            URL.revokeObjectURL(a.href);
-            showStatus(true, '已导出');
-        };
-
-        const doImport = () => {
-            const input = document.getElementById('or-file-input');
-            input.value = '';
-            input.onchange = () => {
-                const f = input.files[0];
-                if (!f) return;
-                const reader = new FileReader();
-                reader.onload = async () => {
-                    try {
-                        const parsed = JSON.parse(reader.result);
-                        if (!parsed || !Array.isArray(parsed.stations)) throw new Error('缺少 stations 数组');
-                        const confirmed = confirm(`将用导入的 ${parsed.stations.length} 路电台**覆盖**当前 ${state.store?.stations?.length || 0} 路，继续？`);
-                        if (!confirmed) return;
-                        state.store = { version: parsed.version ?? 1, source: parsed.source, stations: parsed.stations };
-                        renderList();
-                        showStatus(true, `已导入 ${parsed.stations.length} 路（未保存）`);
-                    } catch (err) { showStatus(false, '导入失败: ' + err.message); }
-                };
-                reader.readAsText(f);
-            };
-            input.click();
-        };
-
-        // 绑定（一次性）
-        if (!listEl.dataset.bound) {
-            listEl.dataset.bound = '1';
-            document.getElementById('or-btn-add')?.addEventListener('click', addStation);
-            document.getElementById('or-btn-save')?.addEventListener('click', save);
-            document.getElementById('or-btn-reload')?.addEventListener('click', load);
-            document.getElementById('or-btn-export')?.addEventListener('click', doExport);
-            document.getElementById('or-btn-import')?.addEventListener('click', doImport);
-            document.getElementById('or-search')?.addEventListener('input', e => {
-                state.filter = e.target.value;
-                renderList();
-            });
-        }
-
-        await load();
     }
 
 
@@ -3908,6 +3961,9 @@ class App {
             if (form.elements['subsonic.cacheOnPlay']) {
                 form.elements['subsonic.cacheOnPlay'].checked = config['subsonic.cacheOnPlay'] === true;
             }
+            if (form.elements['subsonic.addToDefaultList']) {
+                form.elements['subsonic.addToDefaultList'].checked = config['subsonic.addToDefaultList'] !== false;
+            }
             if (form.elements['subsonic.saveDownload']) {
                 form.elements['subsonic.saveDownload'].checked = config['subsonic.saveDownload'] === true;
             }
@@ -4006,6 +4062,7 @@ class App {
             'subsonic.sharedListSort': (formData.get('subsonic.sharedListSort') || '').trim() || 'hot',
             'subsonic.lyricTranslation': formData.get('subsonic.lyricTranslation') === 'on',
             'subsonic.cacheOnPlay': formData.get('subsonic.cacheOnPlay') === 'on',
+            'subsonic.addToDefaultList': formData.get('subsonic.addToDefaultList') === 'on',
             'subsonic.saveDownload': formData.get('subsonic.saveDownload') === 'on',
             'subsonic.playCacheFirst': formData.get('subsonic.playCacheFirst') === 'on',
             'subsonic.playCacheFirstUseOpenlist': formData.get('subsonic.playCacheFirstUseOpenlist') === 'on',
@@ -4730,7 +4787,8 @@ class App {
         const advice = document.getElementById('openlist-naming-advice')
         if (advice) {
             const pattern = this.loadedConfig?.['cache.namingPattern'] || 'simple'
-            advice.textContent = '当前生效的命名格式为「' + pattern + '」（用户级设置可覆盖全局）。在「设置 → 歌曲命名方式」切换格式后，已有文件不会自动改名；请在此先只读预览，确认无误再执行，把本地文件名、缓存索引、备份库记录与云端文件名一起改成新格式。'
+            const label = this._namingPatternLabel(pattern)
+            advice.textContent = '系统默认命名格式为「' + label + '」（仅作为用户未单独设定时的默认值；若用户在 Web 播放器「设置 → 歌曲命名方式」单独设定过，则以用户个人为准）。切换格式后已有文件不会自动改名，请先只读预览确认，再按各用户各自生效的格式同步改名。'
         }
         for (const id of ['openlist-operation-panel', 'openlist-rename-panel', 'openlist-cache-form', 'openlist-cache-shortcut']) {
             const element = document.getElementById(id)
@@ -4885,55 +4943,250 @@ class App {
         }
     }
 
+    _namingPatternLabel(pattern) {
+        const map = {
+            simple: '歌名 - 歌手 - 音质 - 专辑',
+            standard: '歌名_-_歌手_-_音源_-_ID_-_音质（标准）',
+            singer_name_quality_album: '歌手 - 歌名 - 音质 - 专辑',
+            singer_name: '歌手 - 歌名',
+            name_singer: '歌名 - 歌手',
+        }
+        return map[pattern] || String(pattern || '未知格式')
+    }
+
+    _formatRenameUser(user) {
+        return (!user || user === '_open' || user === 'default') ? '公开用户 (_open)' : String(user)
+    }
+
+    _formatRenameFolder(folder) {
+        if (folder === 'cache') return '播放缓存'
+        if (folder === 'music') return '下载音乐'
+        return String(folder || '')
+    }
+
+    _confirmDialog({ title, message, subtext = '', confirmText = '确认', cancelText = '取消' }) {
+        return new Promise((resolve) => {
+            const modal = document.getElementById('modal')
+            const titleEl = document.getElementById('modal-title')
+            const bodyEl = document.getElementById('modal-body')
+            if (!modal || !titleEl || !bodyEl) {
+                resolve(window.confirm(message))
+                return
+            }
+            const esc = (s) => this.escapeHtml(String(s ?? ''))
+            titleEl.textContent = title || '确认操作'
+            bodyEl.innerHTML =
+                '<div class="ol-confirm-body">' +
+                '<div class="ol-confirm-message">' + esc(message) + '</div>' +
+                (subtext ? '<div class="ol-confirm-sub">' + esc(subtext) + '</div>' : '') +
+                '<div class="ol-confirm-actions">' +
+                '<button type="button" class="btn-secondary" data-ol-confirm="cancel">' + esc(cancelText) + '</button>' +
+                '<button type="button" class="btn-primary" data-ol-confirm="ok">' + esc(confirmText) + '</button>' +
+                '</div>' +
+                '</div>'
+            modal.classList.remove('hidden')
+
+            let settled = false
+            const closeBtn = modal.querySelector('.modal-close')
+            const finish = (ok) => {
+                if (settled) return
+                settled = true
+                modal.classList.add('hidden')
+                modal.removeEventListener('click', onBackdrop)
+                document.removeEventListener('keydown', onKeydown)
+                closeBtn?.removeEventListener('click', onCancel)
+                resolve(ok)
+            }
+            const onCancel = () => finish(false)
+            const onBackdrop = (e) => { if (e.target === modal) finish(false) }
+            const onKeydown = (e) => { if (e.key === 'Escape') finish(false) }
+
+            bodyEl.querySelector('[data-ol-confirm="ok"]')?.addEventListener('click', () => finish(true))
+            bodyEl.querySelector('[data-ol-confirm="cancel"]')?.addEventListener('click', onCancel)
+            closeBtn?.addEventListener('click', onCancel)
+            modal.addEventListener('click', onBackdrop)
+            document.addEventListener('keydown', onKeydown)
+        })
+    }
+
+    _renderCacheRenameResult(mode, r) {
+        const out = document.getElementById('openlist-rename-result')
+        if (!out) return
+        const esc = (s) => this.escapeHtml(String(s ?? ''))
+        const isPreview = mode === 'preview'
+
+        const stats = isPreview ? [
+            { label: '已扫描', value: r.scanned || 0, cls: '' },
+            { label: '待改名', value: r.ready || 0, cls: (r.ready || 0) > 0 ? 'is-accent' : '' },
+            { label: '已一致', value: r.unchanged || 0, cls: 'is-good' },
+            { label: '冲突', value: r.conflicts || 0, cls: (r.conflicts || 0) > 0 ? 'is-warn' : '' },
+            { label: '缺失', value: r.missing || 0, cls: (r.missing || 0) > 0 ? 'is-danger' : '' },
+        ] : [
+            { label: '成功改名', value: r.renamed || 0, cls: 'is-good' },
+            { label: '云端改名', value: r.cloudRenamed || 0, cls: 'is-info' },
+            { label: '备份库更新', value: r.dbUpdated || 0, cls: 'is-info' },
+            { label: '已跳过', value: r.skipped || 0, cls: '' },
+            { label: '冲突', value: r.conflicts || 0, cls: (r.conflicts || 0) > 0 ? 'is-warn' : '' },
+            { label: '失败', value: r.failed || 0, cls: (r.failed || 0) > 0 ? 'is-danger' : '' },
+        ]
+
+        const statsHtml = '<div class="ol-rename-stats">' + stats.map(st =>
+            '<div class="ol-rename-stat ' + st.cls + '"><span class="ol-rename-stat-num">' + esc(st.value) + '</span><span class="ol-rename-stat-label">' + esc(st.label) + '</span></div>'
+        ).join('') + '</div>'
+
+        const metaTags = []
+        if (isPreview) {
+            metaTags.push('<span class="ol-rename-tag ' + (r.cloudEnabled ? 'is-good' : 'is-muted') + '">' +
+                (r.cloudEnabled ? '云端同步：已启用（仅改文件名，不重传音频）' : '云端同步：未启用（仅改本地与备份库）') + '</span>')
+            for (const [u, p] of Object.entries(r.namingPatterns || {})) {
+                metaTags.push('<span class="ol-rename-tag is-info" title="' + esc(p) + '">' + esc(this._formatRenameUser(u)) + '：' + esc(this._namingPatternLabel(p)) + '</span>')
+            }
+        }
+        const metaHtml = metaTags.length
+            ? '<div class="ol-rename-meta-box"><div class="ol-rename-meta-label">生效规则</div><div class="ol-rename-meta">' + metaTags.join('') + '</div></div>'
+            : ''
+
+        const notices = []
+        if (r.warning) notices.push('<div class="ol-rename-notice is-warn">' + esc(r.warning) + '</div>')
+        if (r.truncated) notices.push('<div class="ol-rename-notice">当前列表仅展示前 ' + esc((r.items || []).length) + ' 条，执行重命名时将处理全部待改项。</div>')
+
+        const items = Array.isArray(r.items) ? r.items : []
+        const statusMeta = {
+            ready: { label: '待改名', cls: 'is-accent', group: 'actionable' },
+            unchanged: { label: '已一致', cls: 'is-good', group: 'unchanged' },
+            conflict: { label: '冲突', cls: 'is-warn', group: 'issue' },
+            'missing-local': { label: '本地缺失', cls: 'is-danger', group: 'issue' },
+            ok: { label: '已完成', cls: 'is-good', group: 'done' },
+            failed: { label: '失败', cls: 'is-danger', group: 'issue' },
+        }
+
+        const countActionable = items.filter(i => i.status === 'ready').length
+        const countIssue = items.filter(i => ['conflict', 'missing-local', 'failed'].includes(i.status)).length
+        const countUnchanged = items.filter(i => i.status === 'unchanged').length
+        const defaultFilter = isPreview
+            ? (countActionable > 0 ? 'actionable' : (countIssue > 0 ? 'issue' : 'all'))
+            : (countIssue > 0 ? 'issue' : 'all')
+
+        const filters = isPreview ? [
+            { key: 'all', label: '全部 (' + items.length + ')' },
+            { key: 'actionable', label: '待改名 (' + countActionable + ')' },
+            { key: 'issue', label: '冲突/缺失 (' + countIssue + ')' },
+            { key: 'unchanged', label: '已一致 (' + countUnchanged + ')' },
+        ] : [
+            { key: 'all', label: '全部 (' + items.length + ')' },
+            { key: 'issue', label: '冲突/失败 (' + countIssue + ')' },
+        ]
+
+        const distinctUsers = Array.from(new Set(items.map(i => i.user).filter(Boolean)))
+        const userSelectHtml = distinctUsers.length > 1
+            ? '<select class="form-input ol-rename-user-select" data-rename-user-filter aria-label="按用户筛选"><option value="">全部用户</option>' +
+              distinctUsers.map(u => '<option value="' + esc(u) + '">' + esc(this._formatRenameUser(u)) + '</option>').join('') +
+              '</select>'
+            : ''
+
+        const filterHtml = items.length ? '<div class="ol-rename-toolbar"><div class="ol-rename-filters">' + filters.map(f =>
+            '<button type="button" class="ol-rename-chip' + (f.key === defaultFilter ? ' is-active' : '') + '" data-rename-filter="' + f.key + '">' + esc(f.label) + '</button>'
+        ).join('') + '</div>' + userSelectHtml + '</div>' : ''
+
+        const listHtml = items.length ? '<div class="ol-rename-list">' + items.map(item => {
+            const st = statusMeta[item.status] || { label: item.status || '未知', cls: '', group: 'all' }
+            const visible = defaultFilter === 'all' || st.group === defaultFilter
+            const sameName = item.oldFilename === item.newFilename
+            const userLabel = this._formatRenameUser(item.user)
+            const folderLabel = this._formatRenameFolder(item.folder)
+            const hasLrc = !!(item.oldLyricFilename && item.newLyricFilename && item.oldLyricFilename !== item.newLyricFilename)
+            return '<div class="ol-rename-item" data-rename-group="' + st.group + '" data-rename-user="' + esc(item.user || '') + '"' + (visible ? '' : ' style="display:none;"') + '>' +
+                '<div class="ol-rename-item-head">' +
+                '<div class="ol-rename-item-tags">' +
+                '<span class="ol-rename-tag is-user">' + esc(userLabel) + '</span>' +
+                '<span class="ol-rename-tag is-muted">' + esc(folderLabel) + '</span>' +
+                '<span class="ol-rename-tag ' + st.cls + '">' + esc(st.label) + '</span>' +
+                (hasLrc ? '<span class="ol-rename-tag is-info">含歌词</span>' : '') +
+                (item.reason ? '<span class="ol-rename-tag is-warn">' + esc(item.reason) + '</span>' : '') +
+                '</div>' +
+                '</div>' +
+                '<div class="ol-rename-paths' + (sameName ? ' is-same' : '') + '">' +
+                '<div class="ol-rename-path-box is-old"><span class="ol-rename-path-badge">旧</span><span class="ol-rename-path-old" title="' + esc(item.oldFilename) + '">' + esc(item.oldFilename) + '</span></div>' +
+                (sameName ? '' : '<span class="ol-rename-arrow" aria-hidden="true">→</span><div class="ol-rename-path-box is-new"><span class="ol-rename-path-badge is-new">新</span><span class="ol-rename-path-new" title="' + esc(item.newFilename) + '">' + esc(item.newFilename) + '</span></div>') +
+                '</div>' +
+                '</div>'
+        }).join('') + '</div>' : '<div class="ol-rename-empty">没有需要展示的条目</div>'
+
+        out.style.display = 'block'
+        out.innerHTML = statsHtml + metaHtml + notices.join('') + filterHtml + listHtml
+
+        const applyFilters = () => {
+            const activeBtn = out.querySelector('[data-rename-filter].is-active')
+            const groupKey = activeBtn ? activeBtn.getAttribute('data-rename-filter') : 'all'
+            const userKey = out.querySelector('[data-rename-user-filter]')?.value || ''
+            out.querySelectorAll('[data-rename-group]').forEach(el => {
+                const matchGroup = groupKey === 'all' || el.getAttribute('data-rename-group') === groupKey
+                const matchUser = !userKey || el.getAttribute('data-rename-user') === userKey
+                el.style.display = (matchGroup && matchUser) ? '' : 'none'
+            })
+        }
+
+        out.querySelectorAll('[data-rename-filter]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                out.querySelectorAll('[data-rename-filter]').forEach(b => b.classList.toggle('is-active', b === btn))
+                applyFilters()
+            })
+        })
+        out.querySelector('[data-rename-user-filter]')?.addEventListener('change', applyFilters)
+    }
+
     async previewCacheRename() {
         const out = document.getElementById('openlist-rename-result')
+        const btn = document.getElementById('openlist-rename-preview-btn')
+        if (btn) btn.disabled = true
         try {
             if (window.showInfo) window.showInfo('正在只读生成改名清单…')
             const r = await this.request('/api/openlist/cache/rename', { method: 'POST', body: JSON.stringify({ mode: 'preview', limit: 200 }) })
             if (!r || !r.success) throw new Error((r && r.error) || '预览失败')
-            const lines = [
-                '扫描 ' + r.scanned + ' 首；待改名 ' + r.ready + '，已是目标格式 ' + r.unchanged + '，冲突 ' + r.conflicts + '，本地文件缺失 ' + r.missing,
-                '云端同步：' + (r.cloudEnabled ? '已启用（执行时会同步改云端文件名，不重传音频）' : '未启用（只改本地与备份库）'),
-                '各用户生效格式：' + Object.entries(r.namingPatterns || {}).map(([u, p]) => u + '=' + p).join('，'),
-            ]
-            if (r.warning) lines.push('提示：' + r.warning)
-            if (r.truncated) lines.push('（仅列出前 ' + r.items.length + ' 条）')
-            for (const item of (r.items || [])) {
-                lines.push('[' + item.status + (item.reason ? '/' + item.reason : '') + '] ' + item.user + '/' + item.folder + '/' + item.oldFilename + '  →  ' + item.newFilename)
-            }
-            if (out) { out.style.display = 'block'; out.textContent = lines.join('\n') }
+            this._renderCacheRenameResult('preview', r)
             if (window.showSuccess) window.showSuccess('预览完成（只读，未改动任何内容）')
         } catch (e) {
-            if (out) { out.style.display = 'block'; out.textContent = '预览失败：' + (e && e.message || e) }
+            if (out) {
+                out.style.display = 'block'
+                out.innerHTML = '<div class="ol-rename-notice is-danger">预览失败：' + this.escapeHtml((e && e.message) || e) + '</div>'
+            }
             if (window.showError) window.showError('预览失败: ' + (e && e.message || e))
+        } finally {
+            if (btn) btn.disabled = false
         }
     }
 
     async applyCacheRename() {
         const out = document.getElementById('openlist-rename-result')
-        const ready = await this.request('/api/openlist/cache/rename', { method: 'POST', body: JSON.stringify({ mode: 'preview', limit: 1 }) })
-        if (!ready || !ready.success) {
-            if (window.showError) window.showError('无法预览：' + ((ready && ready.error) || '未知错误'))
-            return
-        }
-        if (!window.confirm('将按当前命名格式重命名 ' + ready.ready + ' 个文件（本地 + 备份库记录 + 云端文件名），冲突 ' + ready.conflicts + ' 项会跳过。确认执行？')) return
+        const btn = document.getElementById('openlist-rename-apply-btn')
+        if (btn) btn.disabled = true
         try {
+            const ready = await this.request('/api/openlist/cache/rename', { method: 'POST', body: JSON.stringify({ mode: 'preview', limit: 1 }) })
+            if (!ready || !ready.success) {
+                if (window.showError) window.showError('无法预览：' + ((ready && ready.error) || '未知错误'))
+                return
+            }
+            const confirmed = await this._confirmDialog({
+                title: '确认同步重命名',
+                message: '将按各用户当前生效的命名格式重命名 ' + ready.ready + ' 个文件（同步更新本地文件、缓存索引、备份库记录与云端文件名）。',
+                subtext: '检测到 ' + ready.conflicts + ' 项冲突将被自动跳过（不会覆盖已有文件）；云端仅修改文件名元数据，不会重新上传音频。',
+                confirmText: '确认执行',
+                cancelText: '取消',
+            })
+            if (!confirmed) return
             if (window.showInfo) window.showInfo('正在同步重命名…')
             const r = await this.request('/api/openlist/cache/rename', { method: 'POST', body: JSON.stringify({ mode: 'apply', limit: 2000 }) })
             if (!r || !r.success) throw new Error((r && r.error) || '执行失败')
-            const lines = [
-                '成功 ' + r.renamed + '，跳过 ' + r.skipped + '，冲突 ' + r.conflicts + '，失败 ' + r.failed,
-                '云端重命名 ' + r.cloudRenamed + '，备份库更新 ' + r.dbUpdated,
-            ]
-            for (const item of (r.items || [])) {
-                if (item.status === 'ok') continue
-                lines.push('[' + item.status + (item.reason ? '/' + item.reason : '') + '] ' + item.oldFilename + '  →  ' + item.newFilename)
-            }
-            if (out) { out.style.display = 'block'; out.textContent = lines.join('\n') }
+            this._renderCacheRenameResult('apply', r)
             if (window.showSuccess) window.showSuccess('重命名完成：成功 ' + r.renamed + '，失败 ' + r.failed)
-            if (r.failed || r.conflicts) this.previewCacheRename()
         } catch (e) {
+            if (out) {
+                out.style.display = 'block'
+                out.innerHTML = '<div class="ol-rename-notice is-danger">重命名失败：' + this.escapeHtml((e && e.message) || e) + '</div>'
+            }
             if (window.showError) window.showError('重命名失败: ' + (e && e.message || e))
+        } finally {
+            if (btn) btn.disabled = false
         }
     }
 
@@ -5101,6 +5354,12 @@ class App {
             (c.nextProbeAt ? ' · 下次自动探测：' + esc(time(c.nextProbeAt)) : '') +
             '</div></div><button type="button" class="btn-secondary olb-probe-button" onclick="app.probeOpenlistConnection()" ' +
             (busy || !c.enabled ? 'disabled' : '') + '>' + (busy ? '正在探测…' : '探测连接') + '</button>';
+        const applyBtn = document.getElementById('openlist-rename-apply-btn');
+        if (applyBtn) {
+            const offline = c.enabled && ['unavailable', 'auth_error'].includes(c.state);
+            applyBtn.disabled = offline;
+            applyBtn.title = offline ? 'OpenList 当前不可达，请等待连接恢复后再执行云端同步重命名' : '';
+        }
         if (!this._olbConnectionTimer) this._olbConnectionTimer = setInterval(async () => {
             const el = document.getElementById('olb-connection');
             if (!el || !el.getClientRects().length) return;
@@ -5111,6 +5370,47 @@ class App {
                 if (changed) await this.loadOpenlistBackups(true);
             } catch { /* Keep the last observation; a failed admin request is not OpenList health. */ }
         }, 15000);
+    }
+
+    async probeOverviewWebdav() {
+        const btn = document.getElementById('bm-ov-webdav-probe');
+        if (btn) { btn.disabled = true; btn.textContent = '探测中…'; }
+        try {
+            const result = await this.request('/api/webdav/test', { method: 'POST' });
+            this._webdavLastConn = { online: !!result.success, message: result.message || '' };
+            await this.loadBackupOverview();
+            if (result.success) {
+                if (window.showSuccess) window.showSuccess('WebDAV 连接正常');
+            } else {
+                if (window.showError) window.showError('WebDAV 连接异常：' + (result.message || '请检查配置'));
+            }
+        } catch (error) {
+            this._webdavLastConn = { online: false, message: error.message || '探测失败' };
+            await this.loadBackupOverview();
+            if (window.showError) window.showError('WebDAV 探测失败：' + error.message);
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = '探测连接'; }
+        }
+    }
+
+    async probeOverviewOpenlist() {
+        const btn = document.getElementById('bm-ov-openlist-probe');
+        if (btn) { btn.disabled = true; btn.textContent = '探测中…'; }
+        try {
+            const r = await this.request('/api/openlist/connection', { method: 'POST' });
+            if (r.connection) this.renderOpenlistConnection(r.connection);
+            await this.loadBackupOverview();
+            const state = r.connection?.state;
+            if (state === 'online') {
+                if (window.showSuccess) window.showSuccess('OpenList 连接正常');
+            } else {
+                if (window.showError) window.showError('OpenList 当前不可达：' + (r.connection?.message || state || '未知错误'));
+            }
+        } catch (error) {
+            if (window.showError) window.showError('OpenList 探测失败：' + error.message);
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = '探测连接'; }
+        }
     }
 
     async probeOpenlistConnection() {
@@ -5932,8 +6232,18 @@ class App {
         const form = document.getElementById('config-form');
         if (!form) return;
         const allField = document.getElementById('proxy-all-address-field');
+        const allAutoField = document.getElementById('proxy-all-auto-field');
+        const coverAutoField = document.getElementById('proxy-cover-auto-field');
+        const allEnabled = !!form.elements['proxy.all.enabled']?.checked;
+        const appMode = form.elements['proxy.app.mode']?.value;
         if (allField) {
-            allField.style.display = form.elements['proxy.all.enabled']?.checked ? '' : 'none';
+            allField.style.display = allEnabled ? '' : 'none';
+        }
+        if (allAutoField) {
+            allAutoField.style.display = allEnabled ? '' : 'none';
+        }
+        if (coverAutoField) {
+            coverAutoField.style.display = (allEnabled || appMode === 'on') ? '' : 'none';
         }
         ['music', 'customSource', 'app'].forEach(cat => {
             const field = document.getElementById(`proxy-${cat}-address-field`);
@@ -7967,6 +8277,22 @@ class App {
         }
     }
 
+    openOverviewDetailsModal(key) {
+        const titles = { local: '本地配置备份 · 配置与运行详情', webdav: 'WebDAV 云端备份 · 配置与运行详情', openlist: 'OpenList 云端备份 · 配置与运行详情' };
+        const card = document.getElementById(`bm-ov-${key}`);
+        const extraList = card?.querySelector('.bm-ov-extra-list');
+        const modal = document.getElementById('modal');
+        const titleEl = document.getElementById('modal-title');
+        const bodyEl = document.getElementById('modal-body');
+        if (!modal || !titleEl || !bodyEl) return;
+        titleEl.textContent = titles[key] || '配置与运行详情';
+        const content = extraList && extraList.children.length
+            ? '<dl class="bm-ov-list bm-ov-modal-list">' + extraList.innerHTML + '</dl>'
+            : '<p class="config-hint">暂无更多运行详情</p>';
+        bodyEl.innerHTML = content + '<div class="ol-confirm-actions"><button type="button" class="btn-secondary" onclick="app.closeModal()">关闭</button></div>';
+        modal.classList.remove('hidden');
+    }
+
     async loadBackupOverview() {
         const cfg = this.loadedConfig || {};
         const isEnabled = key => key === 'local' ? cfg['configBackup.enable'] !== false : cfg[key + '.enable'] === true;
@@ -7975,7 +8301,18 @@ class App {
             const list = card?.querySelector('.bm-ov-list');
             if (list) list.hidden = !enabled;
             const extra = card?.querySelector('.bm-ov-details');
-            if (extra) extra.hidden = !enabled;
+            if (extra) {
+                extra.hidden = !enabled;
+                extra.open = false;
+                const summary = extra.querySelector('summary');
+                if (summary && !summary.dataset.modalBound) {
+                    summary.dataset.modalBound = '1';
+                    summary.addEventListener('click', (e) => {
+                        e.preventDefault();
+                        this.openOverviewDetailsModal(key);
+                    });
+                }
+            }
             card?.querySelectorAll('.bm-ov-actions button').forEach((button, index) => { if (index !== 1) button.hidden = !enabled; });
         };
         ['local', 'webdav', 'openlist'].forEach(key => showDetails(key, isEnabled(key)));
@@ -8075,13 +8412,16 @@ class App {
                 const logs = logsRes.logs || [];
                 const latest = logs[0];
                 const latestErr = logs.find(l => l.status && l.status !== 'success');
+                const wdConn = this._webdavLastConn;
+                const wdBadge = !wdEnabled ? '未启用' : !wdHasUrl ? '未填地址' : wdConn ? (wdConn.online ? '在线' : '无法访问') : '已启用';
+                const wdBadgeCls = !wdEnabled ? '' : !wdHasUrl ? 'is-warn' : wdConn ? (wdConn.online ? 'is-on' : 'is-error') : 'is-on';
                 setCard('webdav', {
-                    badge: wdEnabled ? (wdHasUrl ? '已启用' : '未填地址') : '未启用',
-                    badgeCls: wdEnabled ? (wdHasUrl ? 'is-on' : 'is-warn') : '',
+                    badge: wdBadge,
+                    badgeCls: wdBadgeCls,
                     last: latest ? `${this.formatTime(latest.timestamp)} · ${this.getLogTypeText(latest.type)}（${latest.status === 'success' ? '成功' : '失败'}）` : '暂无记录',
                     next: nextTime(runtime.webdav?.nextSyncAt),
                     scope: `增量 ${cfg['sync.interval'] || 60} 分钟 / ZIP ${cfg['sync.backupInterval'] || 24} 小时 · 已选 ${wdTypesCount} 类数据`,
-                    error: latestErr ? `${this.formatTime(latestErr.timestamp)}：${latestErr.message || latestErr.file || '执行失败'}` : '本次启动尚无失败记录',
+                    error: (wdConn && !wdConn.online) ? (wdConn.message || 'WebDAV 当前无法访问') : (latestErr ? `${this.formatTime(latestErr.timestamp)}：${latestErr.message || latestErr.file || '执行失败'}` : '本次启动尚无失败记录'),
                 });
             } catch (err) {
                 setCard('webdav', {
@@ -8095,6 +8435,7 @@ class App {
             }
 
             addDetails('webdav', [
+                ['连接状态', this._webdavLastConn ? (this._webdavLastConn.online ? '在线' : '无法访问') : '未探测（点击下方探测连接）'],
                 ['当前任务', runtime.maintenance ? '恢复维护中' : runtime.webdav?.restoring ? '恢复中' : runtime.webdav?.running ? '备份中' : runtimeError ? '读取失败' : '空闲'],
                 ['下次 ZIP 检查', nextTime(runtime.webdav?.nextZipAt)],
                 ['备份范围', scopeNames('webdav')],
@@ -8112,18 +8453,24 @@ class App {
         if (olEnabled) {
             try {
                 const olRes = await this.request('/api/openlist/backups');
+                if (olRes.connection) this.renderOpenlistConnection(olRes.connection);
+                const connState = olRes.connection?.state || 'unknown';
+                const connOnline = connState === 'online';
+                const connOffline = ['unavailable', 'auth_error'].includes(connState);
+                const connLabel = { online: '连接正常', unavailable: '暂时无法访问', auth_error: '认证异常', unknown: '待探测', disabled: '未启用' }[connState] || '待探测';
                 const rows = olRes.list || [];
                 const completed = rows.filter(r => ['completed', 'verified'].includes(r.status)).length;
                 const failedRows = rows.filter(r => r.status === 'failed');
                 const latestTs = rows.reduce((max, r) => Math.max(max, Number(r.updated_at) || 0), 0);
                 setCard('openlist', {
-                    badge: olEnabled ? (olHasUrl ? (failedRows.length ? '有失败项' : '已启用') : '未填地址') : '未启用',
-                    badgeCls: olEnabled ? (failedRows.length ? 'is-error' : (olHasUrl ? 'is-on' : 'is-warn')) : '',
+                    badge: olEnabled ? (olHasUrl ? (connOffline ? connLabel : (failedRows.length ? '有失败项' : (connOnline ? '在线' : '已启用'))) : '未填地址') : '未启用',
+                    badgeCls: olEnabled ? (connOffline || failedRows.length ? 'is-error' : (olHasUrl ? 'is-on' : 'is-warn')) : '',
                     last: runtime.openlist?.lastRun ? `${time(runtime.openlist.lastRun.at)} · 上传 ${runtime.openlist.lastRun.uploaded} / 下载 ${runtime.openlist.lastRun.downloaded} / 删除 ${runtime.openlist.lastRun.deleted} / 错误 ${runtime.openlist.lastRun.errors.length}` : latestTs ? `${time(latestTs)} · 文件记录更新（上传完成 ${completed} 项，非整轮执行结果）` : '暂无记录',
                     next: nextTime(runtime.openlist?.nextSyncAt),
                     scope: `备份 ${cfg['openlist.syncInterval'] || 60} 分钟 / 检查 ${cfg['openlist.verifyInterval'] || 5} 分钟 · 事件同步最小间隔 5 分钟 · 已选 ${olTypesCount} 类数据`,
-                    error: failedRows.length ? `${failedRows.length} 个文件上传或校验失败（${failedRows[0].error || failedRows[0].name}）` : runtime.openlist?.lastRun?.errors?.join('；') || '当前无失败文件记录',
+                    error: connOffline ? (olRes.connection?.message || 'OpenList 当前不可达') : (failedRows.length ? `${failedRows.length} 个文件上传或校验失败（${failedRows[0].error || failedRows[0].name}）` : runtime.openlist?.lastRun?.errors?.join('；') || '当前无失败文件记录'),
                 });
+                this._olbLastOverviewConn = connLabel;
             } catch (err) {
                 setCard('openlist', {
                     badge: olEnabled ? '已启用' : '未启用',
@@ -8138,6 +8485,7 @@ class App {
             try { rules = JSON.parse(cfg['openlist.userBackups'] || '[]').filter(rule => rule.enabled !== false && rule.backupCache === true); } catch { }
             const counts = runtime.openlist?.counts;
             addDetails('openlist', [
+                ['连接状态', this._olbLastOverviewConn || '待探测'],
                 ['当前任务', runtime.maintenance ? '恢复维护中' : runtime.openlist?.running ? '同步中' : runtime.openlist?.checking ? '后台检查中' : runtimeError ? '读取失败' : '空闲'],
                 ['下次后台检查', nextTime(runtime.openlist?.nextCheckAt)],
                 ['文件记录', counts ? `待上传 ${counts.pending} / 进行中 ${counts.uploading} / 上传完成 ${counts.completed} / 失败 ${counts.failed}` : '状态读取失败'],

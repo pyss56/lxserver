@@ -240,12 +240,6 @@ module.exports = {
   // 环境变量: SUBSONIC_PATH
   "subsonic.path": "/rest",
 
-  // 对外访问基地址 (如 https://music.example.com)
-  // 用于电台等必须返回绝对地址的场景；留空则按请求头 X-Forwarded-Host / X-Real-Host / Host 推断
-  // 反向代理把 Host 改写成 localhost 时，填这里可确保客户端拿到可连的地址
-  // 环境变量: SUBSONIC_PUBLIC_BASE_URL
-  "subsonic.publicBaseUrl": "",
-
   // Subsonic 独立监听端口 (默认 4050；需配合 subsonic.standalone=true 才单独监听，否则共用主服务端口)
   // 环境变量: SUBSONIC_PORT
   "subsonic.port": 4050,
@@ -281,6 +275,10 @@ module.exports = {
   // 是否在 Subsonic 播放音乐时触发服务器缓存保存 (落盘到该用户缓存目录，已缓存自动跳过)
   // 环境变量: SUBSONIC_CACHE_ON_PLAY (true/false)
   "subsonic.cacheOnPlay": false,
+
+  // 是否开启 Subsonic 播放加入默认列表权限 (默认开启；关闭后用户前端隐藏该设置且 Subsonic 播放不自动收录)
+  // 环境变量: SUBSONIC_ADD_TO_DEFAULT_LIST (true/false)
+  "subsonic.addToDefaultList": true,
 
   // 是否在 Subsonic 播放音乐时优先使用本地缓存/下载文件直接流式传输 (默认开启)
   // 环境变量: SUBSONIC_PLAY_CACHE_FIRST (true/false)

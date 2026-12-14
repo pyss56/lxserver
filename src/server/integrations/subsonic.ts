@@ -26,10 +26,12 @@ import { proxyCoverImage } from '@/server/media/coverProxy'
 import { subsonicLog } from '@/utils/log4js'
 import { fetchGenres, fetchRadios, fetchPlaylistsByGenre, fetchRadioSongs, fetchPlaylistSongs, fetchSongsByGenre } from '@/server/utils/discovery'
 import { listRadioStations, getRadioStation, addRadioStation, updateRadioStation, removeRadioStation } from '@/server/music/radioStations'
-import { pickSequentialIndex, commitServed } from '@/server/music/radioCursor'
 import { listOfficialRadioStations } from '@/server/music/officialRadios'
+import { pickSequentialIndex, commitServed } from '@/server/music/radioCursor'
 import { getLocalTracks, localRatingId, findLocalTrack, localMusic, localSong, localAlbums, localArtists, localFile, localCover, localLyrics, serveLocalTrack, isLocalSong, isLocalEntity, getLocalScanStatus, readLocalState, editLocalState, mergeLocalPlaylist } from '@/server/music/subsonicLocal'
 import { getCustomMusicDir } from '@/server/music/customMusicManager'
+import { readSubsonicPreferences } from '@/server/music/subsonicPreferences'
+import { readSubsonicData, subsonicFilePath, updateSubsonicField } from '@/server/music/subsonicStore'
 import { checkLyricCache } from '@/server/music/fileCache'
 import { parseLyrics } from '@/utils/lrcTool'
 import type { LocalTrack } from '@/server/music/subsonicLocal'
@@ -480,7 +482,7 @@ function normalizeSubsonicName(name: string): string {
 }
 
 export function getSubsonicMetaFilePath(username: string): string {
-    return path.join(global.lx.userPath, getUserDirname(username), 'subsonic-meta.json')
+    return subsonicFilePath(username)
 }
 
 export function readSubsonicMeta(username: string): SubsonicMeta {
@@ -491,13 +493,9 @@ export function readSubsonicMeta(username: string): SubsonicMeta {
 
 export function writeSubsonicMeta(username: string, meta: SubsonicMeta) {
     try {
-        const filePath = getSubsonicMetaFilePath(username)
-        const dirPath = path.dirname(filePath)
-        if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true })
-        fs.writeFileSync(filePath + '.meta.tmp', JSON.stringify(meta), 'utf8')
-        fs.renameSync(filePath + '.meta.tmp', filePath)
+        updateSubsonicField(username, 'meta', meta)
     } catch (e) {
-        subsonicLog.error('[Subsonic] Failed to write subsonic-meta.json:', e)
+        subsonicLog.error('[Subsonic] Failed to write subsonic.json (meta):', e)
         throw e
     }
 }
@@ -541,98 +539,68 @@ export interface BookmarkEntry {
 const MAX_SCROBBLES = 2000
 const MAX_QUEUE_IDS = 1000
 
-function getScrobbleFilePath(username: string): string {
-    return path.join(global.lx.userPath, getUserDirname(username), 'subsonic-scrobbles.json')
-}
-
-function getPlayQueueFilePath(username: string): string {
-    return path.join(global.lx.userPath, getUserDirname(username), 'subsonic-playqueue.json')
-}
-
 export function readScrobbles(username: string): ScrobbleEntry[] {
     try {
-        const filePath = getScrobbleFilePath(username)
-        if (fs.existsSync(filePath)) {
-            const data = JSON.parse(fs.readFileSync(filePath, 'utf8'))
-            if (Array.isArray(data)) return data.filter(it => it && typeof it.id === 'string')
-        }
+        const data = readSubsonicData(username).scrobbles
+        if (Array.isArray(data)) return data.filter(it => it && typeof it.id === 'string')
     } catch (e) {
-        subsonicLog.error('[Subsonic] Failed to read subsonic-scrobbles.json:', e)
+        subsonicLog.error('[Subsonic] Failed to read subsonic.json (scrobbles):', e)
     }
     return []
 }
 
 export function writeScrobbles(username: string, list: ScrobbleEntry[]) {
     try {
-        const filePath = getScrobbleFilePath(username)
-        const dirPath = path.dirname(filePath)
-        if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true })
         // 只保留最近若干条，避免长期运行后文件无限增长
         const trimmed = list.length > MAX_SCROBBLES ? list.slice(list.length - MAX_SCROBBLES) : list
-        fs.writeFileSync(filePath, JSON.stringify(trimmed), 'utf8')
+        updateSubsonicField(username, 'scrobbles', trimmed)
     } catch (e) {
-        subsonicLog.error('[Subsonic] Failed to write subsonic-scrobbles.json:', e)
+        subsonicLog.error('[Subsonic] Failed to write subsonic.json (scrobbles):', e)
     }
 }
 
 export function readPlayQueue(username: string): PlayQueueState | null {
     try {
-        const filePath = getPlayQueueFilePath(username)
-        if (fs.existsSync(filePath)) {
-            const data = JSON.parse(fs.readFileSync(filePath, 'utf8'))
-            if (data && Array.isArray(data.ids)) return data as PlayQueueState
-        }
+        const data = readSubsonicData(username).playqueue
+        if (data && Array.isArray(data.ids)) return data as PlayQueueState
     } catch (e) {
-        subsonicLog.error('[Subsonic] Failed to read subsonic-playqueue.json:', e)
+        subsonicLog.error('[Subsonic] Failed to read subsonic.json (playqueue):', e)
     }
     return null
 }
 
 export function writePlayQueue(username: string, state: PlayQueueState) {
     try {
-        const filePath = getPlayQueueFilePath(username)
-        const dirPath = path.dirname(filePath)
-        if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true })
-        fs.writeFileSync(filePath, JSON.stringify({ ...state, ids: state.ids.slice(0, MAX_QUEUE_IDS) }), 'utf8')
+        updateSubsonicField(username, 'playqueue', { ...state, ids: state.ids.slice(0, MAX_QUEUE_IDS) })
     } catch (e) {
-        subsonicLog.error('[Subsonic] Failed to write subsonic-playqueue.json:', e)
+        subsonicLog.error('[Subsonic] Failed to write subsonic.json (playqueue):', e)
     }
-}
-
-function getBookmarkFilePath(username: string): string {
-    return path.join(global.lx.userPath, getUserDirname(username), 'subsonic-bookmarks.json')
 }
 
 export function readBookmarks(username: string): BookmarkEntry[] {
     try {
-        const filePath = getBookmarkFilePath(username)
-        if (fs.existsSync(filePath)) {
-            const data = JSON.parse(fs.readFileSync(filePath, 'utf8'))
-            if (Array.isArray(data)) {
-                return data
-                    .filter(it => it && typeof it.id === 'string')
-                    .map(it => ({
-                        id: it.id,
-                        position: Math.max(0, Math.floor(Number(it.position) || 0)),
-                        comment: typeof it.comment === 'string' ? it.comment : '',
-                        created: Number(it.created) || Date.now(),
-                    }))
-            }
+        const data = readSubsonicData(username).bookmarks
+        if (Array.isArray(data)) {
+            return data
+                .filter(it => it && typeof it.id === 'string')
+                .map(it => ({
+                    id: it.id,
+                    position: Math.max(0, Math.floor(Number(it.position) || 0)),
+                    comment: typeof it.comment === 'string' ? it.comment : '',
+                    created: Number(it.created) || Date.now(),
+                }))
         }
     } catch (e) {
-        subsonicLog.error('[Subsonic] Failed to read subsonic-bookmarks.json:', e)
+        subsonicLog.error('[Subsonic] Failed to read subsonic.json (bookmarks):', e)
     }
     return []
 }
 
 export function writeBookmarks(username: string, list: BookmarkEntry[]) {
     try {
-        const filePath = getBookmarkFilePath(username)
-        const dirPath = path.dirname(filePath)
-        if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true })
-        fs.writeFileSync(filePath, JSON.stringify(list), 'utf8')
+        updateSubsonicField(username, 'bookmarks', list)
     } catch (e) {
-        subsonicLog.error('[Subsonic] Failed to write subsonic-bookmarks.json:', e)
+        subsonicLog.error('[Subsonic] Failed to write subsonic.json (bookmarks):', e)
     }
 }
 
@@ -6370,7 +6338,7 @@ class SubsonicHandler {
             musicInfo = { source: src, songmid: mid, id: mediaId, meta: { songId: mid } }
         }
         const source = musicInfo.source || ''
-        const songmid = String(musicInfo.songmid || musicInfo.meta?.songId || '')
+        const songmid = String(musicInfo.songmid || musicInfo.meta?.songmid || musicInfo.meta?.songId || '')
         if (!source || !songmid) return this.sendError(res, 0, 'Could not resolve media', format)
 
         let result: { url: string, quality: string } | null = null
@@ -6631,30 +6599,7 @@ class SubsonicHandler {
               const playbackSignal = AbortSignal.timeout(4000)
               const cloudQualities = this.getCacheProbeOrder(quality, maxBitrate).qualities
               if (global.lx.config['subsonic.transcode.enabled']) {
-                // [clientFormatFirst] 先合并 extras，再对「实际探测的完整候选列表」排序：
-                //   1) cap(maxBitrate) 内的候选优先，超出上限的兜底候选靠后——避免请求 mp3&128 时把 320k
-                //      排到精确 128k 之前而先命中超限候选并触发转码；
-                //   2) 容器匹配的候选优先（请求 mp3 优先 mp3 副本，flac 副本排最后）；
-                //   3) 同组内按码率降序。
-                // 客户端未声明 format 时完全不排序，保持 getCacheProbeOrder 的原结果。
-                const reqFmt = this.getRequestedAudioFormat(params)
-                const extras = this.getCacheProbeOrder('flac', 0).qualities
-                  .filter((q) => !cloudQualities.includes(q))
-                cloudQualities.push(...extras)
-                if (reqFmt) {
-                  const cap = maxBitrate === 0 ? Infinity : maxBitrate
-                  const kbpsOf = (q: string) => (/flac|master|hires/.test(q) ? 9999 : parseInt(q, 10) || 0)
-                  const containerOf = (q: string) => (/flac|master|hires/.test(q) ? 'flac' : 'mp3')
-                  cloudQualities.sort((a, b) => {
-                    const capA = kbpsOf(a) <= cap ? 0 : 1
-                    const capB = kbpsOf(b) <= cap ? 0 : 1
-                    if (capA !== capB) return capA - capB
-                    const contA = containerOf(a) === reqFmt ? 0 : 1
-                    const contB = containerOf(b) === reqFmt ? 0 : 1
-                    if (contA !== contB) return contA - contB
-                    return kbpsOf(b) - kbpsOf(a)
-                  })
-                }
+                for (const q of this.getCacheProbeOrder('flac', 0).qualities) if (!cloudQualities.includes(q)) cloudQualities.push(q)
               }
               for (const q of cloudQualities) {
                 for (const folder of ['cache', 'music'] as const) {
@@ -6684,7 +6629,9 @@ class SubsonicHandler {
                 }
                 if (deliveryProxy) {
                   try {
-                    const fwd: Record<string, string> = {}
+                    const fwd: Record<string, string> = {
+                      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                    }
                     if (req.headers.range) fwd['Range'] = String(req.headers.range)
                     // 超时只限制建立响应，不能在播放 30 秒后截断整首音频。
                     const controller = new AbortController()
@@ -7060,8 +7007,14 @@ class SubsonicHandler {
             return
         }
 
+        if (req.destroyed || res.destroyed || res.writableEnded) return
+
         const sem = getTranscodeSemaphore(maxConcurrent)
         await sem.acquire()
+        if (req.destroyed || res.destroyed || res.writableEnded) {
+            sem.release()
+            return
+        }
         subsonicLog.info(`[Subsonic] transcode start: target=${maxBitrate}k format=${targetFormat} url=${String(url).slice(0, 60)}`)
 
         // [transcodeOffset] 从指定秒数开始转码（-ss 放在 -i 前做快速定位），用于客户端在转码流里跳转
@@ -7238,7 +7191,7 @@ class SubsonicHandler {
                         name: music.name,
                         singer: music.singer,
                         source,
-                        songmid: meta.songId || rawSongId,
+                        songmid: meta.songmid || rawSongId || meta.songId,
                     }
                     const picUrl = await Promise.race([
                         sdk.getPic(songInfo),
@@ -7441,6 +7394,11 @@ class SubsonicHandler {
             const list = readScrobbles(username)
             list.push({ id: mediaId, time: Date.now() })
             writeScrobbles(username, list)
+            try {
+                await this.addPlayedSongsToDefaultList(username, [mediaId])
+            } catch (e: any) {
+                subsonicLog.warn('[Subsonic] reportPlayback 自动加入默认列表失败:', e?.message || e)
+            }
         }
 
         subsonicLog.debug(`[Subsonic] reportPlayback: state=${state} mediaId=${mediaId} pos=${positionMs}ms rate=${playbackRate} ignore=${ignoreScrobble} (user=${username})`)
@@ -7528,8 +7486,75 @@ class SubsonicHandler {
             subsonicLog.warn('[Subsonic] 播放后触发 OpenList 补传失败:', e?.message || e)
         }
 
+        // [addToDefaultList] 收到有效播放上报后，将歌曲资料加入当前用户的默认列表（与 Web 端逻辑一致）
+        try {
+            await this.addPlayedSongsToDefaultList(username, ids)
+        } catch (e: any) {
+            subsonicLog.warn('[Subsonic] scrobble 自动加入默认列表失败:', e?.message || e)
+        }
+
         subsonicLog.debug(`[Subsonic] scrobble: ${ids.length} 首 (${ids.slice(0, 3).join(', ')}) time=${new Date(eventTime).toISOString()} (user=${username})`)
         return this.sendResponse(res, {}, format)
+    }
+
+    /**
+     * 将 Subsonic 有效播放上报的歌曲资料自动加入当前用户的默认列表（与 Web 端 addToDefaultList 逻辑一致）：
+     * - 仅保存歌曲元数据，不下载/缓存音频文件（不依赖 cacheOnPlay）
+     * - 跳过本地曲库歌曲（local_*）
+     * - 同一歌曲不重复添加；若已存在但不在目标插入端，则移至 top/bottom（遵循 list.addMusicLocationType）
+     * - 默认列表最多保留 200 首
+     */
+    private async addPlayedSongsToDefaultList(username: string, ids: string[]): Promise<void> {
+        if (global.lx.config['subsonic.addToDefaultList'] === false || !username || !ids.length) return
+        if (!readSubsonicPreferences(username).addToDefaultList) return
+        const userSpace = getUserSpace(username)
+        const addMusicLocationType: LX.AddMusicLocationType =
+            getUserConfig(username)['list.addMusicLocationType'] === 'bottom' ? 'bottom' : 'top'
+        const DEFAULT_LIST_MAX_SIZE = 200
+        let changed = false
+
+        for (const rawId of ids) {
+            const id = String(rawId || '').trim()
+            if (!id || isLocalSong(id)) continue
+
+            const currentList = await userSpace.listManage.listDataManage.getListMusics('default')
+            const existingIdx = currentList.findIndex(m => m.id === id)
+            if (existingIdx !== -1) {
+                const alreadyAtTarget =
+                    (addMusicLocationType === 'top' && existingIdx === 0) ||
+                    (addMusicLocationType === 'bottom' && existingIdx === currentList.length - 1)
+                if (alreadyAtTarget) continue
+                const existingMusic = currentList[existingIdx]
+                await userSpace.listManage.listDataManage.listMusicRemove('default', [id])
+                await userSpace.listManage.listDataManage.listMusicAdd('default', [existingMusic], addMusicLocationType)
+                changed = true
+                continue
+            }
+
+            const hit = await this.resolveSongMeta(username, id)
+            if (!hit?.music) {
+                subsonicLog.debug(`[Subsonic] addToDefaultList skipped: metadata not found for ${id} (user=${username})`)
+                continue
+            }
+            await userSpace.listManage.listDataManage.listMusicAdd('default', [hit.music], addMusicLocationType)
+            changed = true
+        }
+
+        if (!changed) return
+
+        const updatedList = await userSpace.listManage.listDataManage.getListMusics('default')
+        if (updatedList.length > DEFAULT_LIST_MAX_SIZE) {
+            const overflow = updatedList.length - DEFAULT_LIST_MAX_SIZE
+            const removeIds = addMusicLocationType === 'bottom'
+                ? updatedList.slice(0, overflow).map(m => m.id)
+                : updatedList.slice(DEFAULT_LIST_MAX_SIZE).map(m => m.id)
+            if (removeIds.length) {
+                await userSpace.listManage.listDataManage.listMusicRemove('default', removeIds)
+            }
+        }
+
+        await userSpace.listManage.createSnapshot()
+        subsonicLog.debug(`[Subsonic] addToDefaultList: updated default list for ${username} (location=${addMusicLocationType})`)
     }
 
     /**
