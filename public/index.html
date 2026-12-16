@@ -464,6 +464,15 @@
 
 
 
+                <!-- 服务器共享电台配置菜单 -->
+                <a href="#" class="nav-item" data-view="official-radios">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <circle cx="12" cy="12" r="2"></circle>
+                        <path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.5 5.5a9 9 0 0 0 0 13M18.5 5.5a9 9 0 0 1 0 13"></path>
+                    </svg>
+                    <span>共享电台</span>
+                </a>
+
                 <a href="#" class="nav-item" data-view="backups">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
@@ -2552,6 +2561,35 @@
                     </div>
                     <div id="logs-content" class="logs-content glass"></div>
                 </div>
+                <!-- 服务器共享电台配置视图 -->
+                <div id="view-official-radios" class="view">
+                    <div class="view-header">
+                        <div class="header-left">
+                            <h3>共享电台配置</h3>
+                            <p class="text-secondary">
+                                服务器级共享电台，所有 Subsonic 用户可见。电台源完全由管理员添加或导入；代码和仓库不提供电台地址。
+                                数据保存在运行时 data/official-radios.json；修改后点「保存」生效。
+                            </p>
+                            <p class="text-secondary">
+                                CSV 列：id、name、streamUrl、group、homepageUrl、coverArt（名称和流地址必填）。导入会全量替换当前待保存列表，确认后仍需点「保存」才写入服务器。
+                            </p>
+                        </div>
+                        <div class="header-right">
+                            <span id="or-count" class="chip">0 路</span>
+                            <input type="text" id="or-search" class="input-sm" placeholder="搜索名称/分组..." style="width:180px;padding:6px 10px;border-radius:6px;border:1px solid var(--border, #3a3a4a);background:var(--bg-input, rgba(255,255,255,.04));color:var(--text, #ddd);">
+                            <button id="or-btn-add" class="btn-primary" type="button">＋ 添加</button>
+                            <button id="or-btn-import" class="btn-secondary" type="button">导入 CSV（全量覆盖）</button>
+                            <button id="or-btn-export" class="btn-secondary" type="button">导出 CSV</button>
+                            <button id="or-btn-save" class="btn-primary" type="button">保存</button>
+                            <button id="or-btn-reload" class="btn-secondary" type="button">重置</button>
+                            <input type="file" id="or-file-input" accept=".csv,text/csv,text/plain" style="display:none">
+                            <span id="or-status" class="status-indicator hidden"></span>
+                        </div>
+                    </div>
+                    <div id="or-meta" class="official-radios-meta"></div>
+                    <div id="or-list" class="or-list"></div>
+                </div>
+
                 <!-- 备份管理视图 (快照管理 & 系统配置备份) -->
                 <!-- 备份管理（统一入口）：概览 / 本地备份 / 云端备份 / 数据恢复 / 记录与校验 / OpenList 播放缓存 -->
                 <div id="view-backups" class="view">

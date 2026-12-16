@@ -26,6 +26,7 @@ import { proxyCoverImage } from '@/server/media/coverProxy'
 import { subsonicLog } from '@/utils/log4js'
 import { fetchGenres, fetchRadios, fetchPlaylistsByGenre, fetchRadioSongs, fetchPlaylistSongs, fetchSongsByGenre } from '@/server/utils/discovery'
 import { listRadioStations, getRadioStation, addRadioStation, updateRadioStation, removeRadioStation } from '@/server/music/radioStations'
+import { listOfficialRadioStations } from '@/server/music/officialRadios'
 import { getLocalTracks, localRatingId, findLocalTrack, localMusic, localSong, localAlbums, localArtists, localFile, localCover, localLyrics, serveLocalTrack, isLocalSong, isLocalEntity, getLocalScanStatus, readLocalState, editLocalState, mergeLocalPlaylist } from '@/server/music/subsonicLocal'
 import { getCustomMusicDir, serveCustomFile, getCustomCover } from '@/server/music/customMusicManager'
 import { readSubsonicPreferences } from '@/server/music/subsonicPreferences'
@@ -4133,6 +4134,7 @@ class SubsonicHandler {
             const officialUsable = await this.isOfficialRadioAvailable(official) // 上游取歌接口失效时隐藏，避免「点了没反应」
             const userStations = listRadioStations(username) // 用户自建电台：分用户独立落盘持久化
             const playlistStations = await this.getPlaylistRadioStations() // 音乐源歌单：本服随机取歌
+            const sharedStations = listOfficialRadioStations() // 管理员在后台维护的服务器级共享电台，数据来自 data/official-radios.json
             // [修复] 本服生成的电台 streamUrl 是相对路径（/rest/stream?id=radio_tx_99），
             // 但协议里客户端会把它当作可直接播放的绝对地址，相对路径在第三方客户端必然失败。
             // 这里按当前访问地址补全（尊重反向代理的 X-Forwarded-Proto）。
@@ -4182,6 +4184,13 @@ class SubsonicHandler {
                     streamUrl: absolutize(r.streamUrl),
                     homepageUrl: r.homepageUrl || '',
                     coverArt: r.coverArt || undefined,
+                })),
+                ...sharedStations.map((s) => ({
+                    id: s.id,
+                    name: s.name,
+                    streamUrl: s.streamUrl,
+                    homepageUrl: s.homepageUrl || '',
+                    coverArt: s.coverArt || undefined,
                 })),
             ]
             if (format === 'json') {
