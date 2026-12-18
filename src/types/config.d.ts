@@ -351,7 +351,7 @@ declare namespace LX {
 
     /**
      * getInternetRadioStations 返回的电台来源 (默认 shared)
-     * - shared: 服务器提供的电台（官方电台、音源歌单、管理员维护的共享电台）
+     * - shared: 仅管理员维护的服务器级共享电台（默认）
      * - user: 仅当前用户自建电台
      * - both: 服务器电台 + 用户自建电台
      */

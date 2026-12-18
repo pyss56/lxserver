@@ -2234,12 +2234,12 @@
                                     <div class="config-field subsonic-item-card">
                                         <label class="config-label">网络电台来源 <button type="button" class="help-icon"
                                                 aria-label="查看帮助说明" onclick="app.toggleHelp(this)"
-                                                data-help="决定 Subsonic 客户端「网络电台」列表里出现哪些电台：默认显示服务器提供的电台（含管理员维护的共享电台、QQ 官方电台与音源歌单电台）；也可改为只显示各用户自建电台，或两者都显示。保存后客户端重新拉取电台列表即生效。">?</button></label>
-                                        <span class="config-field-desc">控制 getInternetRadioStations 返回服务器电台、用户自建电台还是两者</span>
+                                                data-help="决定 Subsonic 客户端「网络电台」列表里出现哪些电台：默认只显示管理员在「共享电台」页维护的服务器级电台；也可改为只显示各用户自建电台，或两者都显示。保存后客户端重新拉取电台列表即生效。">?</button></label>
+                                        <span class="config-field-desc">控制 getInternetRadioStations 返回共享电台、用户自建电台还是两者</span>
                                         <select name="subsonic.radioSource" class="form-input config-input">
-                                            <option value="shared">服务器提供的电台（默认）</option>
+                                            <option value="shared">仅服务器共享电台（默认）</option>
                                             <option value="user">仅当前用户自建电台</option>
-                                            <option value="both">服务器电台 + 用户自建电台</option>
+                                            <option value="both">共享电台 + 用户自建电台</option>
                                         </select>
                                     </div>
 

@@ -256,7 +256,7 @@ module.exports = {
   "subsonic.path": "/rest",
 
   // getInternetRadioStations 返回哪些电台来源
-  // shared=服务器提供的电台(官方/歌单/共享，默认) | user=仅当前用户自建电台 | both=两者都返回
+  // shared=仅服务器共享电台(默认) | user=仅当前用户自建电台 | both=两者都返回
   // 环境变量: SUBSONIC_RADIO_SOURCE
   "subsonic.radioSource": "shared",
 
