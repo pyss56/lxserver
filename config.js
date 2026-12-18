@@ -255,6 +255,11 @@ module.exports = {
   // 环境变量: SUBSONIC_PATH
   "subsonic.path": "/rest",
 
+  // getInternetRadioStations 返回哪些电台来源
+  // shared=服务器提供的电台(官方/歌单/共享，默认) | user=仅当前用户自建电台 | both=两者都返回
+  // 环境变量: SUBSONIC_RADIO_SOURCE
+  "subsonic.radioSource": "shared",
+
   // 是否启用 Subsonic 独立监听端口 (默认关闭；关闭后仅走主端口 subsonic.path)
   "subsonic.standalone": false,
 

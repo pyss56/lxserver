@@ -56,12 +56,16 @@ See [favorites and playlist synchronization](../guide/subsonic-local-library.md#
 | `getSimilarSongs`, `getSimilarSongs2`, `getSonicSimilarTracks` | Select similar tracks using conditions such as the same artist; no acoustic analysis |
 | `getTopSongs` | Artist top tracks |
 | `getRecommendedSongs`, `getDailySongs`, `getSongsByTag` | Server recommendations; the last two are aliases, and `getSongsByTag` does not perform independent tag search |
-| `getInternetRadioStations` | Available official stations, user stations and source-playlist stations |
+| `getInternetRadioStations` | Internet radio list; sources controlled by `subsonic.radioSource` (server-provided stations by default) |
 | `createInternetRadioStation`, `updateInternetRadioStation`, `deleteInternetRadioStation` | User station management; a plural delete compatibility entry is also accepted |
 
 Daily recommendations obtain tracks from online recommended albums, deduplicate them and use stable shuffling within a day. Upstream failures can fall back to the last successful results. Per-account filtering excludes tracks in the disliked rating range: `0 < rating <= subsonic.dislikeRating`, whose default threshold is 1.
 
 Server-generated station streams use absolute URLs with expiring tickets rather than long-lived credentials. External user station URLs are returned as configured. Reverse proxies must pass the correct protocol information, and clients must be able to reach these URLs. Unavailable official upstream stations are temporarily hidden.
+
+Server-shared stations are maintained by an administrator under "Shared Radios" and are visible to all Subsonic users; they support editing, reordering and full CSV import/export. No station sources ship with the code or repository; data is stored at runtime in `data/official-radios.json`. CSV import only replaces the pending list in the page; click Save to write it to the server.
+
+Which stations are returned is controlled by `subsonic.radioSource`: `shared` (default) returns server-provided stations (official stations, source-playlist stations and administrator-maintained shared stations), `user` returns only the current user's stations, and `both` returns both. The setting takes effect immediately after saving; clients see the change on their next station-list refresh.
 
 ### Playback activity, queues and bookmarks
 

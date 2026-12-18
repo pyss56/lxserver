@@ -4276,6 +4276,9 @@ class App {
             if (form.elements['subsonic.path']) {
                 form.elements['subsonic.path'].value = config['subsonic.path'] || '/rest';
             }
+            if (form.elements['subsonic.radioSource']) {
+                form.elements['subsonic.radioSource'].value = config['subsonic.radioSource'] || 'shared';
+            }
             if (form.elements['subsonic.enableDebug']) {
                 form.elements['subsonic.enableDebug'].checked = config['subsonic.enableDebug'] === true;
             }
@@ -4479,6 +4482,7 @@ class App {
             'subsonic.port': parseInt(formData.get('subsonic.port')) || 0,
             'subsonic.onlineSearch': formData.get('subsonic.onlineSearch') === 'on',
             'subsonic.onlineSearchMode': formData.get('subsonic.onlineSearchMode') || 'fallback',
+            'subsonic.radioSource': (formData.get('subsonic.radioSource') || '').trim() || 'shared',
             'subsonic.onlineSearchSources': (formData.get('subsonic.onlineSearchSources') || '').trim() || 'wy,tx,kw,kg,mg',
             'subsonic.localPlaylist': formData.get('subsonic.localPlaylist') === 'on',
             'subsonic.customPlaylist': formData.get('subsonic.customPlaylist') === 'on',

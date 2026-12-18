@@ -4130,11 +4130,17 @@ class SubsonicHandler {
 
     private async handleGetInternetRadioStations(res: http.ServerResponse, username: string, params: URLSearchParams, format: string) {
         try {
-            const official = await fetchRadios()           // QQ 官方电台：streamUrl 指向本服 /rest/stream?id=radio_tx_*
-            const officialUsable = await this.isOfficialRadioAvailable(official) // 上游取歌接口失效时隐藏，避免「点了没反应」
-            const userStations = listRadioStations(username) // 用户自建电台：分用户独立落盘持久化
-            const playlistStations = await this.getPlaylistRadioStations() // 音乐源歌单：本服随机取歌
-            const sharedStations = listOfficialRadioStations() // 管理员在后台维护的服务器级共享电台，数据来自 data/official-radios.json
+            // 电台来源可配置：shared(默认)=服务器提供的电台(官方/歌单/共享) / user=仅当前用户自建 / both=两者都返回
+            const radioSourceRaw = String((global.lx.config as any)?.['subsonic.radioSource'] || 'shared').trim().toLowerCase()
+            const radioSource: 'shared' | 'user' | 'both' =
+                radioSourceRaw === 'user' || radioSourceRaw === 'both' ? radioSourceRaw : 'shared'
+            const includeShared = radioSource === 'shared' || radioSource === 'both'
+            const includeUser = radioSource === 'user' || radioSource === 'both'
+            const official = includeShared ? await fetchRadios() : []           // QQ 官方电台：streamUrl 指向本服 /rest/stream?id=radio_tx_*
+            const officialUsable = includeShared ? await this.isOfficialRadioAvailable(official) : false // 上游取歌接口失效时隐藏，避免「点了没反应」
+            const userStations = includeUser ? listRadioStations(username) : [] // 用户自建电台：分用户独立落盘持久化
+            const playlistStations = includeShared ? await this.getPlaylistRadioStations() : [] // 音乐源歌单：本服随机取歌
+            const sharedStations = includeShared ? listOfficialRadioStations() : [] // 管理员在后台维护的服务器级共享电台，数据来自 data/official-radios.json
             // [修复] 本服生成的电台 streamUrl 是相对路径（/rest/stream?id=radio_tx_99），
             // 但协议里客户端会把它当作可直接播放的绝对地址，相对路径在第三方客户端必然失败。
             // 这里按当前访问地址补全（尊重反向代理的 X-Forwarded-Proto）。
