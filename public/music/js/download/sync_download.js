@@ -107,7 +107,19 @@
       if (!resp || !resp.success) {
         $('sd-playlist-loading')?.classList.add('hidden')
         const list = $('sd-playlist-list')
-        if (list) list.innerHTML = `<div class="text-center py-8 text-red-500 text-xs">${(resp && resp.message) || '加载失败，请检查登录状态'}</div>`
+        const reason = typeof window.formatErrorReason === 'function'
+          ? window.formatErrorReason(resp && resp.message, '加载失败，请检查登录状态')
+          : ((resp && resp.message) || '加载失败，请检查登录状态')
+        if (list) {
+          list.innerHTML = typeof window.renderErrorState === 'function'
+            ? window.renderErrorState({
+                title: '获取同步歌单失败',
+                subtitle: reason,
+                retryOnClick: 'window.SyncDownloadPanel?.loadStatus?.()',
+                wrapperClass: 'py-10 px-4'
+              })
+            : `<div class="text-center py-8 text-red-500 text-xs">${_esc(reason)}</div>`
+        }
         return
       }
       _currentData = resp.data
@@ -121,7 +133,19 @@
       console.warn('[SyncDownload] 加载状态失败:', e)
       $('sd-playlist-loading')?.classList.add('hidden')
       const list = $('sd-playlist-list')
-      if (list) list.innerHTML = `<div class="text-center py-8 text-red-500 text-xs">加载失败: ${e.message}</div>`
+      const reason = typeof window.formatErrorReason === 'function'
+        ? window.formatErrorReason(e, '请检查网络连接或稍后重试')
+        : (e.message || '请检查网络连接或稍后重试')
+      if (list) {
+        list.innerHTML = typeof window.renderErrorState === 'function'
+          ? window.renderErrorState({
+              title: '获取同步歌单失败',
+              subtitle: reason,
+              retryOnClick: 'window.SyncDownloadPanel?.loadStatus?.()',
+              wrapperClass: 'py-10 px-4'
+            })
+          : `<div class="text-center py-8 text-red-500 text-xs">加载失败: ${_esc(reason)}</div>`
+      }
     }
   }
 
@@ -144,11 +168,23 @@
     const embedSw = $('sd-embed-lyric-switch')
     if (embedSw) embedSw.checked = data.syncDownload?.embedLyric !== false
 
+    // 歌单目录下应用自定义子目录模板开关（默认 false）
+    const applyDirSw = $('sd-apply-dir-template-switch')
+    if (applyDirSw) applyDirSw.checked = !!data.syncDownload?.applyDirTemplate
+    refreshDirTemplateHint(data.storageLocation)
+
     // 同步目标音质
     const qualitySelect = $('sd-quality-select')
     if (qualitySelect) {
       qualitySelect.value = data.syncDownload?.preferredQuality || '320k'
     }
+
+    // 本地已有直接跳过开关（默认 false）
+    const skipExistingSw = $('sd-skip-existing-switch')
+    if (skipExistingSw) skipExistingSw.checked = !!data.syncDownload?.skipExisting
+
+    // 解析与换源规则（默认遵循自动容灾）
+    renderResolvePolicyUI(data.syncDownload)
 
     // 时间信息
     const lastTime = $('sd-last-sync-time')
@@ -220,9 +256,45 @@
       }
 
       // 更新 footer 目录显示
-      const dirDisplay = { root: 'music/用户/歌单名/', data: 'data/music/用户/歌单名/', custom: '自定义目录/歌单名/' }
-      const footerDir = $('sd-footer-dir')
-      if (footerDir) footerDir.textContent = dirDisplay[curLoc] || `${curLoc}/`
+      refreshDirTemplateHint(curLoc)
+    }
+  }
+
+  const refreshDirTemplateHint = (storageLocOverride) => {
+    const loc = storageLocOverride || window._sdStorageLocation || _currentData?.storageLocation || 'data'
+    const basePrefix = loc === 'root' ? 'music/<用户>/<歌单名>'
+      : loc === 'custom' ? '自定义目录/<歌单名>'
+      : 'data/music/<用户>/<歌单名>'
+    const applyDirSw = $('sd-apply-dir-template-switch')
+    const enabled = applyDirSw ? !!applyDirSw.checked : !!_currentData?.syncDownload?.applyDirTemplate
+    const dirTpl = (window.settings?.serverDownloadDirTemplate || '').trim()
+    const platformTpls = window.settings?.serverPlatformTemplates || {}
+    const platformDirOverrideCount = Object.values(platformTpls).filter(
+      v => v && v.enabled && typeof v.downloadDirTemplate === 'string' && v.downloadDirTemplate.trim() !== ''
+    ).length
+    const platformNote = platformDirOverrideCount > 0
+      ? ` <span class="text-sky-600 dark:text-sky-400 font-medium">（另已启用 ${platformDirOverrideCount} 个平台独立目录规则，下载时将按歌曲所属平台生效）</span>`
+      : ''
+
+    const hintEl = $('sd-dir-template-path-hint')
+    if (hintEl) {
+      if (!enabled) {
+        hintEl.innerHTML = `当前路径结构：<code class="font-mono text-emerald-600 dark:text-emerald-400">${_esc(basePrefix)}/歌曲文件</code>`
+      } else if (dirTpl) {
+        hintEl.innerHTML = `当前路径结构：<code class="font-mono text-teal-600 dark:text-teal-400">${_esc(basePrefix)}/${_esc(dirTpl)}/歌曲文件</code>${platformNote}`
+      } else if (platformDirOverrideCount > 0) {
+        hintEl.innerHTML = `当前路径结构：<code class="font-mono text-emerald-600 dark:text-emerald-400">${_esc(basePrefix)}/歌曲文件</code> <span class="text-sky-600 dark:text-sky-400 font-medium">（已启用 ${platformDirOverrideCount} 个平台独立目录规则，对应平台将按独立模板归档）</span>`
+      } else {
+        hintEl.innerHTML = `当前路径结构：<code class="font-mono text-emerald-600 dark:text-emerald-400">${_esc(basePrefix)}/歌曲文件</code> <span class="text-amber-600 dark:text-amber-400 font-medium">（当前未设置子目录模板，前往设置配置后生效）</span>`
+      }
+    }
+
+    const footerDir = $('sd-footer-dir')
+    if (footerDir) {
+      const footerBase = loc === 'root' ? 'music/用户/歌单名/'
+        : loc === 'custom' ? '自定义目录/歌单名/'
+        : 'data/music/用户/歌单名/'
+      footerDir.textContent = (enabled && dirTpl) ? `${footerBase}${dirTpl}/` : footerBase
     }
   }
 
@@ -316,6 +388,13 @@
                    : ''
                  const sFallback = `<div class="w-9 h-9 rounded-lg bg-red-100 dark:bg-red-950/50 text-red-500 dark:text-red-400 flex items-center justify-center shrink-0 border border-red-200/50 dark:border-red-900/40 text-xs shadow-xs" ${s.cover ? 'style="display:none"' : ''}><i class="fas fa-music text-[11px]"></i></div>`
                  const sSrcBadge = getSourceBadge(s.source, false)
+                 const categoryBadgeMap = {
+                   strict_quality: { text: '严格音质未达标', cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30' },
+                   source_restricted: { text: '禁止换源拦截', cls: 'bg-orange-500/15 text-orange-700 dark:text-orange-300 border-orange-500/30' },
+                   download_failed: { text: '下载失败', cls: 'bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30' },
+                   resolve_failed: { text: '未下载', cls: 'bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30' },
+                 }
+                 const catMeta = categoryBadgeMap[s.category] || categoryBadgeMap.resolve_failed
 
                  return `
                    <div class="p-2 rounded-xl bg-gray-50/90 dark:bg-gray-800/80 hover:bg-gray-100/90 dark:hover:bg-gray-750 border border-gray-200/60 dark:border-gray-700/60 transition-colors flex items-center justify-between gap-2.5">
@@ -329,7 +408,7 @@
                          <div class="flex items-center gap-1.5 flex-wrap">
                            <span class="text-xs font-bold text-gray-800 dark:text-gray-100 truncate max-w-[180px] sm:max-w-[260px]" title="${_esc(s.name || s.id)}">${_esc(s.name || s.id)}</span>
                            ${sSrcBadge}
-                           <span class="inline-flex items-center justify-center h-[18px] leading-none px-1.5 rounded-md text-[9px] font-semibold bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/30">未下载</span>
+                           <span class="inline-flex items-center justify-center h-[18px] leading-none px-1.5 rounded-md text-[9px] font-semibold border ${catMeta.cls}">${catMeta.text}</span>
                          </div>
                          <div class="flex items-center gap-2 text-[10px] text-gray-500 dark:text-gray-400 mt-0.5">
                            <span class="truncate max-w-[140px] sm:max-w-[200px]" title="${_esc(s.singer || '未知歌手')}"><i class="fas fa-user text-[8px] mr-1 opacity-60"></i>${_esc(s.singer || '未知歌手')}</span>
@@ -338,10 +417,18 @@
                          </div>
                        </div>
                      </div>
-                      <div class="text-right shrink-0 max-w-[130px] sm:max-w-[160px] min-w-0">
-                        ${typeof window.createMarqueeHtml === 'function'
-                          ? window.createMarqueeHtml(s.reason || '解析失败', 'text-[9px] text-red-500 dark:text-red-400 font-mono text-right')
-                          : `<span class="text-[9px] text-red-500 dark:text-red-400 font-mono block truncate" title="${_esc(s.reason)}">${_esc(s.reason || '解析失败')}</span>`}
+                      <div class="flex items-center gap-2 shrink-0 max-w-[210px] sm:max-w-[250px] min-w-0">
+                        <div class="min-w-0 max-w-[115px] sm:max-w-[145px] text-right">
+                          ${typeof window.createMarqueeHtml === 'function'
+                            ? window.createMarqueeHtml(s.reason || '解析失败', 'text-[9px] text-red-500 dark:text-red-400 font-mono text-right')
+                            : `<span class="text-[9px] text-red-500 dark:text-red-400 font-mono block truncate" title="${_esc(s.reason)}">${_esc(s.reason || '解析失败')}</span>`}
+                        </div>
+                        <button type="button"
+                          onclick="window.SyncDownloadPanel.retryFailedSong('${_esc(pl.id)}', '${_esc(s.id)}', this)"
+                          class="sd-retry-song-btn px-2 py-1 text-[10px] font-semibold rounded-lg bg-emerald-500/10 hover:bg-emerald-500 text-emerald-700 dark:text-emerald-300 hover:text-white border border-emerald-500/30 transition-colors shrink-0 cursor-pointer"
+                          title="临时允许跨平台换源与必要音质降级，单独重试此曲">
+                          放开换源重试
+                        </button>
                       </div>
                    </div>
                  `
@@ -483,13 +570,32 @@
   // 同步运行时锁定 / 停止时解锁所有可配置控件
   // ─────────────────────────────────────────────
   const setSettingsLocked = (locked) => {
-    // 顶部三个主控件
+    // 顶部主控件
     const masterSw = $('sd-master-switch')
     const qualitySel = $('sd-quality-select')
     const storageSel = $('sd-storage-select')
+    const applyDirSw = $('sd-apply-dir-template-switch')
+    const skipExistingSw = $('sd-skip-existing-switch')
+    const sourceFallbackSel = $('sd-source-fallback-mode')
+    const qualityFallbackSw = $('sd-quality-fallback-switch')
+    const fallbackPrioritySel = $('sd-fallback-priority-select')
+    const strictMatchSw = $('sd-strict-match-switch')
+    const requestDelaySel = $('sd-request-delay-select')
     if (masterSw)  masterSw.disabled  = locked
     if (qualitySel) qualitySel.disabled = locked
     if (storageSel) storageSel.disabled = locked
+    if (applyDirSw) applyDirSw.disabled = locked
+    if (skipExistingSw) skipExistingSw.disabled = locked
+    if (sourceFallbackSel) sourceFallbackSel.disabled = locked
+    if (qualityFallbackSw) qualityFallbackSw.disabled = locked
+    if (fallbackPrioritySel) fallbackPrioritySel.disabled = locked
+    if (strictMatchSw) strictMatchSw.disabled = locked
+    if (requestDelaySel) requestDelaySel.disabled = locked
+    document.querySelectorAll('.sd-retry-song-btn').forEach(btn => {
+      btn.disabled = locked
+      btn.classList.toggle('opacity-40', locked)
+      btn.classList.toggle('pointer-events-none', locked)
+    })
 
     // 所有歌单的启用 toggle
     document.querySelectorAll('.sd-playlist-toggle').forEach(chk => {
@@ -650,6 +756,259 @@
     }
   }
 
+  const FALLBACK_SOURCE_CATALOG = [
+    { id: 'tx', label: 'QQ音乐' },
+    { id: 'wy', label: '网易云' },
+    { id: 'kg', label: '酷狗' },
+    { id: 'kw', label: '酷我' },
+    { id: 'mg', label: '咪咕' },
+  ]
+  const DEFAULT_FALLBACK_ORDER = FALLBACK_SOURCE_CATALOG.map(s => s.id)
+
+  const getPolicyState = (sd) => {
+    const syncDownload = sd || _currentData?.syncDownload || {}
+    const sourceFallbackMode = ['auto', 'original_only', 'preferred_order'].includes(syncDownload.sourceFallbackMode)
+      ? syncDownload.sourceFallbackMode
+      : 'auto'
+    const allowQualityFallback = syncDownload.allowQualityFallback !== false
+    const fallbackPriority = syncDownload.fallbackPriority === 'source_first' ? 'source_first' : 'quality_first'
+    const preferredFallbackSources = Array.isArray(syncDownload.preferredFallbackSources) && syncDownload.preferredFallbackSources.length > 0
+      ? syncDownload.preferredFallbackSources.filter(s => DEFAULT_FALLBACK_ORDER.includes(s))
+      : [...DEFAULT_FALLBACK_ORDER]
+    const strictMatch = syncDownload.strictMatch === true
+    const requestDelayMs = [0, 500, 1000, 2000].includes(Number(syncDownload.requestDelayMs)) ? Number(syncDownload.requestDelayMs) : 0
+    return { sourceFallbackMode, allowQualityFallback, fallbackPriority, preferredFallbackSources, strictMatch, requestDelayMs }
+  }
+
+  const renderPreferredSourcesList = (selectedList) => {
+    const container = $('sd-preferred-sources-list')
+    if (!container) return
+    const labelMap = Object.fromEntries(FALLBACK_SOURCE_CATALOG.map(s => [s.id, s.label]))
+    const active = selectedList.filter(id => labelMap[id])
+    const inactive = DEFAULT_FALLBACK_ORDER.filter(id => !active.includes(id))
+
+    const activeHtml = active.map((id, idx) => `
+      <div class="inline-flex items-center rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold overflow-hidden">
+        ${idx > 0 ? `<button type="button" onclick="window.SyncDownloadPanel.movePreferredFallbackSource('${id}', -1)" class="px-1.5 py-1 hover:bg-emerald-500/20 cursor-pointer" title="上移优先级"><i class="fas fa-chevron-left text-[9px]"></i></button>` : ''}
+        <button type="button" onclick="window.SyncDownloadPanel.togglePreferredFallbackSource('${id}')" class="px-2 py-1 hover:bg-emerald-500/20 cursor-pointer" title="点击停用该回退源">
+          ${idx + 1}. ${_esc(labelMap[id])}
+        </button>
+        ${idx < active.length - 1 ? `<button type="button" onclick="window.SyncDownloadPanel.movePreferredFallbackSource('${id}', 1)" class="px-1.5 py-1 hover:bg-emerald-500/20 cursor-pointer" title="下移优先级"><i class="fas fa-chevron-right text-[9px]"></i></button>` : ''}
+      </div>
+    `).join('')
+
+    const inactiveHtml = inactive.map(id => `
+      <button type="button" onclick="window.SyncDownloadPanel.togglePreferredFallbackSource('${id}')"
+        class="px-2 py-1 rounded-lg bg-white dark:bg-gray-700/70 border border-gray-200 dark:border-gray-600 text-gray-500 dark:text-gray-400 hover:border-emerald-400 text-[11px] cursor-pointer"
+        title="点击加入回退列表">
+        + ${_esc(labelMap[id])}
+      </button>
+    `).join('')
+
+    container.innerHTML = activeHtml + inactiveHtml
+  }
+
+  const renderResolvePolicyUI = (sd) => {
+    const policy = getPolicyState(sd)
+    const modeSel = $('sd-source-fallback-mode')
+    const qualitySw = $('sd-quality-fallback-switch')
+    const prioritySel = $('sd-fallback-priority-select')
+    const strictMatchSw = $('sd-strict-match-switch')
+    const requestDelaySel = $('sd-request-delay-select')
+    const preferredWrap = $('sd-preferred-sources-wrap')
+    const priorityWrap = $('sd-fallback-priority-wrap')
+    const strictMatchWrap = $('sd-strict-match-wrap')
+    const resetWrap = $('sd-policy-reset-wrap')
+    const summaryBadge = $('sd-policy-summary-badge')
+
+    if (modeSel) modeSel.value = policy.sourceFallbackMode
+    if (qualitySw) qualitySw.checked = policy.allowQualityFallback
+    if (prioritySel) prioritySel.value = policy.fallbackPriority
+    if (strictMatchSw) strictMatchSw.checked = policy.strictMatch
+    if (requestDelaySel) requestDelaySel.value = String(policy.requestDelayMs)
+    if (preferredWrap) preferredWrap.classList.toggle('hidden', policy.sourceFallbackMode !== 'preferred_order')
+    if (priorityWrap) priorityWrap.classList.toggle('hidden', policy.sourceFallbackMode === 'original_only' || !policy.allowQualityFallback)
+    if (strictMatchWrap) strictMatchWrap.classList.toggle('hidden', policy.sourceFallbackMode === 'original_only')
+
+    renderPreferredSourcesList(policy.preferredFallbackSources)
+
+    const isDefault = policy.sourceFallbackMode === 'auto' && policy.allowQualityFallback && policy.fallbackPriority === 'quality_first' && !policy.strictMatch && policy.requestDelayMs === 0
+    if (resetWrap) resetWrap.classList.toggle('hidden', isDefault)
+    if (summaryBadge) {
+      if (isDefault) {
+        summaryBadge.textContent = '默认 · 允许自动换源与降级'
+        summaryBadge.className = 'px-1.5 py-0.5 text-[10px] font-medium rounded-md bg-gray-100 dark:bg-gray-700/80 text-gray-600 dark:text-gray-300'
+      } else {
+        const parts = []
+        if (policy.sourceFallbackMode === 'original_only') parts.push('仅原平台')
+        else if (policy.sourceFallbackMode === 'preferred_order') parts.push(`指定${policy.preferredFallbackSources.length}源回退`)
+        else parts.push('自动换源')
+        parts.push(policy.allowQualityFallback ? (policy.fallbackPriority === 'source_first' ? '同源降级优先' : '允许降级') : '严格音质')
+        if (policy.strictMatch && policy.sourceFallbackMode !== 'original_only') parts.push('防错配')
+        if (policy.requestDelayMs > 0) parts.push(`${policy.requestDelayMs / 1000}s间隔`)
+        summaryBadge.textContent = `自定义 · ${parts.join(' · ')}`
+        summaryBadge.className = 'px-1.5 py-0.5 text-[10px] font-semibold rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+      }
+    }
+  }
+
+  const togglePolicyPanel = () => {
+    const panel = $('sd-policy-panel')
+    const chevron = $('sd-policy-chevron')
+    if (!panel) return
+    const willOpen = panel.classList.contains('hidden')
+    panel.classList.toggle('hidden', !willOpen)
+    if (chevron) chevron.classList.toggle('rotate-180', willOpen)
+  }
+
+  const saveResolvePolicyPatch = async (patch) => {
+    const resp = await apiFetch('/api/user/sync-download/settings', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    })
+    if (resp?.success === false) throw new Error(resp.message || '保存解析规则失败')
+    if (_currentData?.syncDownload) Object.assign(_currentData.syncDownload, patch)
+    renderResolvePolicyUI(_currentData?.syncDownload)
+  }
+
+  const onSourceFallbackModeChange = async (mode) => {
+    try {
+      const policy = getPolicyState()
+      const patch = { sourceFallbackMode: mode }
+      if (mode === 'preferred_order' && (!Array.isArray(_currentData?.syncDownload?.preferredFallbackSources) || _currentData.syncDownload.preferredFallbackSources.length === 0)) {
+        patch.preferredFallbackSources = policy.preferredFallbackSources
+      }
+      await saveResolvePolicyPatch(patch)
+    } catch (e) {
+      console.warn('[SyncDownload] 保存跨平台换源策略失败:', e)
+      renderResolvePolicyUI(_currentData?.syncDownload)
+    }
+  }
+
+  const onQualityFallbackChange = async (enabled) => {
+    try {
+      await saveResolvePolicyPatch({ allowQualityFallback: !!enabled })
+    } catch (e) {
+      console.warn('[SyncDownload] 保存音质降级开关失败:', e)
+      renderResolvePolicyUI(_currentData?.syncDownload)
+    }
+  }
+
+  const onFallbackPriorityChange = async (priority) => {
+    try {
+      await saveResolvePolicyPatch({ fallbackPriority: priority })
+    } catch (e) {
+      console.warn('[SyncDownload] 保存回退优先级失败:', e)
+      renderResolvePolicyUI(_currentData?.syncDownload)
+    }
+  }
+
+  const togglePreferredFallbackSource = async (sourceId) => {
+    try {
+      const policy = getPolicyState()
+      let next = [...policy.preferredFallbackSources]
+      if (next.includes(sourceId)) {
+        if (next.length <= 1) return // 至少保留一个回退源
+        next = next.filter(s => s !== sourceId)
+      } else {
+        next.push(sourceId)
+      }
+      await saveResolvePolicyPatch({ preferredFallbackSources: next })
+    } catch (e) {
+      console.warn('[SyncDownload] 更新回退平台列表失败:', e)
+    }
+  }
+
+  const movePreferredFallbackSource = async (sourceId, delta) => {
+    try {
+      const policy = getPolicyState()
+      const next = [...policy.preferredFallbackSources]
+      const idx = next.indexOf(sourceId)
+      const targetIdx = idx + delta
+      if (idx < 0 || targetIdx < 0 || targetIdx >= next.length) return
+      const [moved] = next.splice(idx, 1)
+      next.splice(targetIdx, 0, moved)
+      await saveResolvePolicyPatch({ preferredFallbackSources: next })
+    } catch (e) {
+      console.warn('[SyncDownload] 调整回退平台顺序失败:', e)
+    }
+  }
+
+  const onStrictMatchChange = async (enabled) => {
+    try {
+      await saveResolvePolicyPatch({ strictMatch: !!enabled })
+    } catch (e) {
+      console.warn('[SyncDownload] 保存防错配校验开关失败:', e)
+      renderResolvePolicyUI(_currentData?.syncDownload)
+    }
+  }
+
+  const onRequestDelayChange = async (ms) => {
+    const val = Number(ms) || 0
+    try {
+      await saveResolvePolicyPatch({ requestDelayMs: val })
+    } catch (e) {
+      console.warn('[SyncDownload] 保存请求间隔失败:', e)
+      renderResolvePolicyUI(_currentData?.syncDownload)
+    }
+  }
+
+  const retryFailedSong = async (playlistId, songId, btnEl) => {
+    if (!playlistId || !songId) return
+    if (btnEl) {
+      btnEl.disabled = true
+      btnEl.textContent = '重试中...'
+    }
+    try {
+      const resp = await apiFetch('/api/user/sync-download/retry-song', {
+        method: 'POST',
+        body: JSON.stringify({ playlistId, songId }),
+      })
+      if (!resp?.success) throw new Error(resp?.message || '重试失败')
+      if (typeof window.showToast === 'function') window.showToast(resp.message || '重试成功', 'success')
+      await loadStatus()
+      const failedBox = $(`sd-card-failed-${playlistId}`)
+      if (failedBox) failedBox.classList.remove('hidden')
+    } catch (e) {
+      console.warn('[SyncDownload] 单曲放开换源重试失败:', e)
+      if (typeof window.showToast === 'function') window.showToast(e?.message || '重试失败', 'error')
+      if (btnEl) {
+        btnEl.disabled = false
+        btnEl.textContent = '放开换源重试'
+      }
+    }
+  }
+
+  const resetResolvePolicy = async () => {
+    try {
+      await saveResolvePolicyPatch({
+        sourceFallbackMode: 'auto',
+        allowQualityFallback: true,
+        fallbackPriority: 'quality_first',
+        preferredFallbackSources: [...DEFAULT_FALLBACK_ORDER],
+        strictMatch: false,
+        requestDelayMs: 0,
+      })
+    } catch (e) {
+      console.warn('[SyncDownload] 恢复默认规则失败:', e)
+    }
+  }
+
+  const onSkipExistingChange = async (enabled) => {
+    try {
+      const resp = await apiFetch('/api/user/sync-download/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ skipExisting: !!enabled }),
+      })
+      if (resp?.success === false) throw new Error(resp.message || '保存跳过已有歌曲开关失败')
+      if (_currentData?.syncDownload) _currentData.syncDownload.skipExisting = !!enabled
+    } catch (e) {
+      console.warn('[SyncDownload] 保存跳过已有歌曲开关失败:', e)
+      const sw = $('sd-skip-existing-switch')
+      if (sw) sw.checked = !enabled
+    }
+  }
+
   const onDownloadLyricChange = async (enabled) => {
     try {
       const resp = await apiFetch('/api/user/sync-download/settings', {
@@ -677,6 +1036,72 @@
       console.warn('[SyncDownload] 保存嵌入 USLT 开关失败:', e)
       const sw = $('sd-embed-lyric-switch')
       if (sw) sw.checked = !enabled
+    }
+  }
+
+  const promptAndReorganizeSyncDir = async (enabled) => {
+    const title = enabled ? '应用子目录模板到已有同步歌单' : '恢复同步歌单平铺目录'
+    const msg = enabled
+      ? '已开启「歌单目录下应用自定义子目录模板」。是否立即将已同步歌单中的现有歌曲自动移动到对应的模板子目录？（如 <歌单名>/<模板目录>/歌曲，自定义目录与内置目录均支持）'
+      : '已关闭「歌单目录下应用自定义子目录模板」。是否立即将已同步歌单子目录中的现有歌曲自动恢复平铺到各自歌单根目录？（<歌单名>/歌曲）'
+
+    let confirmed = false
+    if (typeof window.showSelect === 'function') {
+      confirmed = await window.showSelect(title, msg)
+    } else {
+      confirmed = window.confirm(`${title}\n\n${msg}`)
+    }
+    if (!confirmed) return
+
+    if (typeof window.showLoading === 'function') {
+      window.showLoading(enabled ? '正在按模板整理同步歌单目录...' : '正在恢复同步歌单平铺目录...')
+    }
+    try {
+      const resp = await apiFetch('/api/user/sync-download/reorganize', {
+        method: 'POST',
+        body: JSON.stringify({ applyDirTemplate: !!enabled }),
+      })
+      if (typeof window.hideLoading === 'function') window.hideLoading()
+      if (!resp || resp.success === false) {
+        throw new Error(resp?.message || '重组同步歌单目录失败')
+      }
+      const resultMsg = resp.message || (enabled ? `已移动 ${resp.moved ?? 0} 首歌曲` : `已恢复 ${resp.moved ?? 0} 首歌曲`)
+      if (typeof window.showSuccess === 'function') window.showSuccess(resultMsg)
+      else if (typeof window.showToast === 'function') window.showToast('success', resultMsg)
+
+      if (window.LocalMusicManager && typeof window.LocalMusicManager.fetchData === 'function') {
+        window.LocalMusicManager.fetchData(true)
+      }
+      if (window.CustomDirManager && typeof window.CustomDirManager.fetchData === 'function') {
+        window.CustomDirManager.fetchData(true)
+      }
+      window.NamingTemplateEditor?.loadAllRemoteData?.(true)
+    } catch (e) {
+      if (typeof window.hideLoading === 'function') window.hideLoading()
+      const errMsg = '目录重组失败: ' + (e?.message || '网络错误')
+      if (typeof window.showError === 'function') window.showError(errMsg)
+      else if (typeof window.showToast === 'function') window.showToast('error', errMsg)
+    }
+  }
+
+  const onApplyDirTemplateChange = async (enabled) => {
+    try {
+      const resp = await apiFetch('/api/user/sync-download/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ applyDirTemplate: !!enabled }),
+      })
+      if (resp?.success === false) throw new Error(resp.message || '保存子目录模板开关失败')
+      if (_currentData?.syncDownload) _currentData.syncDownload.applyDirTemplate = !!enabled
+      if (window.NamingTemplateEditor && typeof window.NamingTemplateEditor.setSyncApplyDirTemplate === 'function') {
+        window.NamingTemplateEditor.setSyncApplyDirTemplate(!!enabled)
+      }
+      refreshDirTemplateHint()
+      await promptAndReorganizeSyncDir(!!enabled)
+    } catch (e) {
+      console.warn('[SyncDownload] 保存子目录模板开关失败:', e)
+      const sw = $('sd-apply-dir-template-switch')
+      if (sw) sw.checked = !enabled
+      refreshDirTemplateHint()
     }
   }
 
@@ -923,10 +1348,25 @@
   window.SyncDownloadPanel = {
     open,
     close,
+    loadStatus,
     onMasterSwitch,
     onQualityChange,
+    onSkipExistingChange,
+    togglePolicyPanel,
+    onSourceFallbackModeChange,
+    onQualityFallbackChange,
+    onFallbackPriorityChange,
+    togglePreferredFallbackSource,
+    movePreferredFallbackSource,
+    onStrictMatchChange,
+    onRequestDelayChange,
+    retryFailedSong,
+    resetResolvePolicy,
     onDownloadLyricChange,
     onEmbedLyricChange,
+    onApplyDirTemplateChange,
+    promptAndReorganizeSyncDir,
+    refreshDirTemplateHint,
     onPlaylistToggle,
     triggerSync,
     cancelSync,

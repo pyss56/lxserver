@@ -34,8 +34,13 @@ window.LocalMusicManager = {
     currentManualResults: [],    // 搜索回来的结果缓存
     currentManualPage: 1,        // 当前搜索页码
     isManualSearching: false,    // 全局锁，防止滚动触发多次加载
-    selectedSubPath: '',         // [New] 当前选中的子目录
+    selectedSubPath: '',         // [Compat] 单选时的当前子目录
+    selectedSubPaths: new Set(), // [New] 多选子目录集合（空集合 = 全部）
     subPathModalMode: 'filter',  // [New] 'filter' | 'categorize'
+    subPathMultiMode: false,     // [New] 弹窗多选开关
+    subPathExpandedDirs: new Set(), // [New] 目录树已展开节点
+    pendingSubPathAll: true,     // [New] 弹窗待确认：全部
+    pendingSubPaths: new Set(),  // [New] 弹窗待确认：选中的子目录集合
     cacheKey: 'lx_lm_filters',   // [New] localStorage key
     enableReMapping: false,
     listEventsBound: false,
@@ -587,6 +592,10 @@ window.LocalMusicManager = {
                 case 'manual':
                     this.openManualIndexModal(index);
                     break;
+                case 'filter-subpath':
+                    event.stopPropagation();
+                    this.toggleSubPathFilterFromRow(target.dataset.lmSubpath || '');
+                    break;
                 case 'login':
                     this.openSyncLogin();
                     break;
@@ -614,6 +623,7 @@ window.LocalMusicManager = {
             sortBy: this.sortBy,
             sortOrder: this.sortOrder,
             selectedSubPath: this.selectedSubPath,
+            selectedSubPaths: Array.from(this.selectedSubPaths),
             // 持久化目录位置选择（root/data），默认 root
             location: locationEl ? locationEl.value : 'root'
         };
@@ -639,7 +649,14 @@ window.LocalMusicManager = {
                 this.filterSource = toSet(filters.filterSource);
                 this.sortBy = filters.sortBy || 'mtime';
                 this.sortOrder = filters.sortOrder || 'desc';
-                this.selectedSubPath = filters.selectedSubPath || '';
+                if (Array.isArray(filters.selectedSubPaths) && filters.selectedSubPaths.length > 0) {
+                    this.selectedSubPaths = new Set(filters.selectedSubPaths.filter(Boolean));
+                } else if (filters.selectedSubPath) {
+                    this.selectedSubPaths = new Set([filters.selectedSubPath]);
+                } else {
+                    this.selectedSubPaths = new Set();
+                }
+                this.selectedSubPath = this.selectedSubPaths.size === 1 ? Array.from(this.selectedSubPaths)[0] : '';
 
                 // 恢复目录位置（优先本地存储，默认 root）
                 if (locationEl) {
@@ -670,13 +687,7 @@ window.LocalMusicManager = {
                 this._syncTagUI('lm-source-tags', this.filterSource);
                 this._syncTagUI('lm-status-tags', this.filterStatus);
 
-                const subPathText = document.getElementById('lm-subpath-text');
-                if (subPathText) {
-                    let displayText = this.selectedSubPath;
-                    if (this.selectedSubPath === '') displayText = '全部';
-                    else if (this.selectedSubPath === '__ROOT__') displayText = '根目录';
-                    subPathText.innerText = displayText;
-                }
+                this.updateSubPathButtonUI();
             } else {
                 // 没有本地缓存时，默认显示根目录
                 if (locationEl) {
@@ -835,9 +846,9 @@ window.LocalMusicManager = {
             this.originalData = [];
             this.displayData = [];
             // Reset subpath when changing location
+            this.selectedSubPaths.clear();
             this.selectedSubPath = '';
-            const subPathText = document.getElementById('lm-subpath-text');
-            if (subPathText) subPathText.innerText = '全部';
+            this.updateSubPathButtonUI();
 
             this.saveFilters();
             await this.fetchData();
@@ -962,9 +973,9 @@ window.LocalMusicManager = {
         this._syncTagUI('lm-source-tags', this.filterSource);
         this._syncTagUI('lm-status-tags', this.filterStatus);
 
+        this.selectedSubPaths.clear();
         this.selectedSubPath = '';
-        const subPathText = document.getElementById('lm-subpath-text');
-        if (subPathText) subPathText.innerText = '\u5168\u90e8';
+        this.updateSubPathButtonUI();
 
         localStorage.removeItem(this.cacheKey);
         const activeDot = document.getElementById('lm-filter-active-dot');
@@ -1160,10 +1171,19 @@ window.LocalMusicManager = {
             if (!searchMatcher(searchValues)) return false;
             if (!quickSearchMatcher(searchValues)) return false;
 
-            // SubPath check
-            if (this.selectedSubPath !== '') {
-                const target = this.selectedSubPath === '__ROOT__' ? '' : this.selectedSubPath;
-                if ((item.subPath || '') !== target) return false;
+            // SubPath check (支持多选 + 多层子目录前缀匹配：选中父目录展示其下所有子目录歌曲)
+            if (this.selectedSubPaths && this.selectedSubPaths.size > 0) {
+                const itemSub = (item.subPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+                let matched = false;
+                for (const target of this.selectedSubPaths) {
+                    if (target === '__ROOT__') {
+                        if (itemSub === '') { matched = true; break; }
+                    } else if (itemSub === target || itemSub.startsWith(target + '/')) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return false;
             }
 
             return true;
@@ -1173,10 +1193,10 @@ window.LocalMusicManager = {
         const subPathBtn = document.getElementById('lm-subpath-btn');
         if (subPathBtn) {
             if (this.filterFolder !== 'music') {
-                if (this.selectedSubPath !== '') {
+                if (this.selectedSubPaths.size > 0 || this.selectedSubPath !== '') {
+                    this.selectedSubPaths.clear();
                     this.selectedSubPath = '';
-                    const subPathText = document.getElementById('lm-subpath-text');
-                    if (subPathText) subPathText.innerText = '全部';
+                    this.updateSubPathButtonUI();
                     // Re-filter if we just reset
                     return setTimeout(() => window.LocalMusicManager.applyFilters(), 0);
                 }
@@ -1225,7 +1245,7 @@ window.LocalMusicManager = {
 
         // 4. Update UI Indicator
         const dot = document.getElementById('lm-filter-active-dot');
-        const hasActiveFilters = this.searchKeyword || this.quickSearchKeyword || this.filterQuality.size > 0 || this.filterFolder !== 'all' || this.filterStatus.size > 0 || this.filterSource.size > 0;
+        const hasActiveFilters = this.searchKeyword || this.quickSearchKeyword || this.filterQuality.size > 0 || this.filterFolder !== 'all' || this.filterStatus.size > 0 || this.filterSource.size > 0 || this.selectedSubPaths.size > 0;
         if (dot) {
             if (hasActiveFilters) dot.classList.remove('hidden');
             else dot.classList.add('hidden');
@@ -1380,12 +1400,26 @@ window.LocalMusicManager = {
             const safeSinger = this.escapeHtml(item.singer || '未知歌手');
             const safeAlbum = this.escapeHtml(item.album || '--');
             const displayedSource = item.downloadSource || item.source;
-            const safeSource = this.escapeHtml((displayedSource === 'unknown' || displayedSource === 'local') ? '未知' : (displayedSource || ''));
+            const platformMeta = this.getPlatformBadgeMeta(displayedSource);
+            const safePlatformLabel = this.escapeHtml(platformMeta.label);
             const sourceTitle = item.downloadSource && item.downloadSource !== item.source
                 ? `下载来源：${item.downloadSource}；歌曲平台：${item.source || '未知'}`
                 : `歌曲平台：${item.source || '未知'}`;
             const safeSourceTitle = this.escapeAttr(sourceTitle);
-            const safeSubPath = this.escapeHtml(item.subPath || '');
+            const rawSubPath = String(item.subPath || '').trim();
+            const safeSubPath = this.escapeHtml(rawSubPath);
+            const safeSubPathAttr = this.escapeAttr(rawSubPath);
+            const safeShortSubPath = this.escapeHtml(this.formatSubPathDisplay(rawSubPath));
+            const isSubPathActive = !!rawSubPath && this.selectedSubPaths.has(rawSubPath);
+            const subPathActionHint = isSubPathActive
+                ? '点击取消目录筛选'
+                : (this.filterFolder !== 'music'
+                    ? '点击将自动切换至「下载」并按此目录筛选'
+                    : '点击按此目录筛选');
+            const subPathTooltip = rawSubPath
+                ? `${rawSubPath}${item.manualSubPath ? '（手动归类，自动整理不覆盖）' : ''} · ${subPathActionHint}`
+                : '';
+            const safeSubPathTooltip = this.escapeAttr(subPathTooltip);
             const isUnindexed = item.source === 'unknown' || item.source === 'local' || (item.songmid && String(item.songmid).includes(' - '));
             const isNoTag = (n) => !n || n === '未知歌曲' || n === '未知歌手' || n.toLowerCase() === 'unknown';
             const missingID3 = isNoTag(item.name) || isNoTag(item.singer) || isUnindexed;
@@ -1435,13 +1469,18 @@ window.LocalMusicManager = {
                 const d = new Date(ts);
                 return d.toLocaleDateString() + ' ' + d.toLocaleTimeString().slice(0, 5);
             };
+            const fullTimeText = formatTime(item.mtime);
+            const compactTimeText = this.formatCompactTime(item.mtime);
+            const safeFullTime = this.escapeAttr(fullTimeText);
 
-            const folderIcon = item.folder === 'music' ? '<i class="fas fa-download text-blue-500 mr-1" title="下载目录"></i>' : '<i class="fas fa-hdd text-emerald-500 mr-1" title="缓存目录"></i>';
+            const folderIcon = item.folder === 'music'
+                ? '<i class="fas fa-download text-blue-500 text-[10px] shrink-0" title="下载目录"></i>'
+                : '<i class="fas fa-hdd text-emerald-500 text-[10px] shrink-0" title="缓存目录"></i>';
 
             html += `
-            <div class="flex items-center gap-2 sm:grid sm:grid-cols-12 md:gap-4 px-2.5 py-2 sm:p-2 rounded-xl hover:t-bg-item-hover transition-all t-border-main border-b last:border-b-0 group relative ${isSelected ? 't-bg-item-hover ring-1 ring-emerald-500/30' : ''}" data-lm-row-index="${index}">
+            <div class="lm-grid-row px-2.5 py-2 sm:px-3 sm:py-2 rounded-xl hover:t-bg-item-hover transition-all t-border-main border-b last:border-b-0 group relative ${isSelected ? 't-bg-item-hover ring-1 ring-emerald-500/30' : ''}" data-lm-row-index="${index}">
                 <!-- # / Batch -->
-                <div class="w-5 flex-shrink-0 sm:w-auto sm:col-span-1 text-center text-[11px] sm:text-xs font-mono t-text-muted flex items-center justify-center">
+                <div class="w-5 flex-shrink-0 sm:w-auto text-center text-[11px] sm:text-xs font-mono t-text-muted flex items-center justify-center">
                     <div class="${this.batchMode ? 'hidden' : 'block'}">${index + 1}</div>
                     <div class="${this.batchMode ? 'block' : 'hidden'}">
                         <label class="flex items-center justify-center w-full h-full cursor-pointer">
@@ -1452,7 +1491,7 @@ window.LocalMusicManager = {
                 </div>
 
                 <!-- Song & Cover -->
-                <div class="flex-1 min-w-0 sm:col-span-5 md:col-span-4 lg:col-span-4 flex items-center pr-1 sm:pr-2 cursor-pointer" data-lm-action="play" data-lm-index="${index}">
+                <div class="flex-1 min-w-0 flex items-center pr-1 sm:pr-2 cursor-pointer" data-lm-action="play" data-lm-index="${index}">
                     ${coverHtml}
                     <div class="min-w-0 flex-1">
                         <!-- Song Name -->
@@ -1478,13 +1517,13 @@ window.LocalMusicManager = {
                         <!-- Row 3: Mobile & Tablet extra info (hidden on md/lg desktop where dedicated column exists) -->
                         <div class="md:hidden text-[9px] mt-1 flex items-center gap-1 min-w-0 flex-nowrap overflow-x-auto no-scrollbar">
                             <!-- Source Tag -->
-                            <div class="inline-flex items-center gap-1 px-1.5 py-0.5 bg-gray-100/90 dark:bg-gray-800/90 rounded-full t-text-muted shrink-0 leading-none">
+                            <div class="inline-flex items-center gap-1 shrink-0 leading-none">
                                 ${folderIcon}
-                                <span class="font-bold uppercase tracking-tight text-[9px]" title="${safeSourceTitle}">${safeSource}</span>
+                                <span class="lm-platform-badge ${platformMeta.cls} !text-[9px] !px-1.5 !py-0.5" title="${safeSourceTitle}">${safePlatformLabel}</span>
                             </div>
                             
-                            <!-- SubPath (if any) -->
-                            ${item.subPath ? `<span class="t-text-muted opacity-50 truncate max-w-[50px] sm:max-w-[80px] italic text-[9px] shrink min-w-0" title="${safeSubPath}">${safeSubPath}</span>` : ''}
+                            <!-- SubPath (if any, clickable) -->
+                            ${rawSubPath ? `<button type="button" data-lm-action="filter-subpath" data-lm-subpath="${safeSubPathAttr}" class="lm-subpath-chip ${isSubPathActive ? 'lm-subpath-chip-active' : ''} !text-[9px] !py-0.5 max-w-[125px] sm:max-w-[170px] shrink min-w-0" title="${safeSubPathTooltip}"><i class="far fa-folder text-[8px] opacity-80 shrink-0"></i>${item.manualSubPath ? '<i class="fas fa-thumbtack text-[7px] opacity-75 shrink-0"></i>' : ''}<span class="truncate font-mono">${safeShortSubPath}</span></button>` : ''}
                             
                             <!-- Status Badges -->
                             <div class="flex items-center gap-1 shrink-0">
@@ -1512,37 +1551,50 @@ window.LocalMusicManager = {
                 </div>
 
                 <!-- Singer -->
-                <div class="hidden sm:block sm:col-span-4 md:col-span-3 lg:col-span-2 text-xs t-text-main truncate pr-2">
+                <div class="hidden sm:block min-w-0 text-xs t-text-main truncate pr-1" title="${safeSinger}">
                     ${safeSinger}
                 </div>
 
                 <!-- Album -->
-                <div class="hidden lg:block lg:col-span-2 text-xs t-text-muted truncate pr-2">
+                <div class="hidden lg:block min-w-0 text-xs t-text-muted truncate pr-1" title="${safeAlbum}">
                     ${safeAlbum}
                 </div>
 
-                <!-- Source/Info with Metadata Status -->
-                <div class="hidden md:flex flex-col md:col-span-2 lg:col-span-1 text-xs t-text-muted pr-2">
-                    <div class="flex items-center gap-1 mb-1">
+                <!-- Source/Info with Metadata Status & SubPath -->
+                <div class="hidden md:flex flex-col gap-1 min-w-0 overflow-hidden text-xs t-text-muted">
+                    <!-- Line 1: Folder Icon + Platform Badge + Compact Status -->
+                    <div class="flex items-center gap-1.5 min-w-0 flex-wrap">
                         ${folderIcon}
-                        <span class="truncate font-medium" title="${safeSourceTitle}">${safeSource}</span>
+                        <span class="lm-platform-badge ${platformMeta.cls}" title="${safeSourceTitle}">${safePlatformLabel}</span>
+                        ${missingID3 ? '<span class="px-1.5 py-0.5 bg-red-100/90 text-red-600 dark:bg-red-900/30 dark:text-red-400 rounded text-[9px] font-bold leading-none shrink-0">缺标签</span>' : ''}
+                        ${missingCover ? '<span class="px-1.5 py-0.5 bg-orange-100/90 text-orange-600 dark:bg-orange-900/30 dark:text-orange-400 rounded text-[9px] font-bold leading-none shrink-0">缺封面</span>' : ''}
+                        ${missingLyric ? '<span class="px-1.5 py-0.5 bg-amber-100/90 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 rounded text-[9px] font-bold leading-none shrink-0">缺词</span>' : ''}
+                        ${metadataUnsupported && !missingLyric ? `<span class="px-1.5 py-0.5 bg-amber-100/90 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 rounded text-[9px] font-bold leading-none shrink-0" title="${this.escapeAttr(item.embedLyricError || item.metadataError || '音频容器不支持写入标签')}">外置词</span>` : ''}
+                        ${(!missingID3 && !missingCover && !missingLyric) ? '<span class="px-1.5 py-0.5 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 rounded text-[9px] font-semibold leading-none shrink-0">完整</span>' : ''}
                     </div>
-                    ${item.subPath ? `<div class="text-[9px] text-emerald-500 font-mono truncate mb-1" title="${safeSubPath}"><i class="far fa-folder mr-1 opacity-70"></i>${safeSubPath}</div>` : ''}
-                    <div class="flex flex-wrap gap-1">
-                        ${missingID3 ? '<span class="px-1 py-0 bg-red-100 text-red-600 dark:bg-red-900/30 dark:text-red-400 rounded text-[9px] font-bold">缺标签</span>' : ''}
-                        ${missingCover ? '<span class="px-1 py-0 bg-orange-100 text-orange-600 dark:bg-orange-900/30 dark:text-orange-400 rounded text-[9px] font-bold">缺封面</span>' : ''}
-                        ${missingLyric ? '<span class="px-1 py-0 bg-yellow-100 text-yellow-600 dark:bg-yellow-900/30 dark:text-yellow-400 rounded text-[9px] font-bold">缺词</span>' : ''}
-                        ${metadataUnsupported && !missingLyric ? `<span class="px-1 py-0 bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 rounded text-[9px] font-bold" title="${this.escapeAttr(item.embedLyricError || item.metadataError || '音频容器不支持写入标签')}">仅外置词</span>` : ''}
-                        ${(!missingID3 && !missingCover && !missingLyric) ? '<span class="px-1 py-0 bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400 rounded text-[9px] font-bold">完整</span>' : ''}
+
+                    <!-- Line 2: Clickable Tail-Preserving SubPath Chip -->
+                    ${rawSubPath ? `
+                    <div class="min-w-0 max-w-full flex items-center">
+                        <button type="button" data-lm-action="filter-subpath" data-lm-subpath="${safeSubPathAttr}"
+                            class="lm-subpath-chip ${isSubPathActive ? 'lm-subpath-chip-active' : ''}"
+                            title="${safeSubPathTooltip}">
+                            <i class="far fa-folder text-[9px] opacity-80 shrink-0"></i>
+                            ${item.manualSubPath ? '<i class="fas fa-thumbtack text-[8px] opacity-75 shrink-0" title="手动归类目录"></i>' : ''}
+                            <span class="truncate font-mono">${safeShortSubPath}</span>
+                        </button>
                     </div>
-                    <div class="text-[9px] mt-1 opacity-70 scale-90 origin-left">${formatTime(item.mtime)}</div>
+                    ` : ''}
+
+                    <!-- Line 3: File Size + Compact Timestamp -->
+                    <div class="flex items-center gap-1.5 text-[10px] font-mono opacity-75 min-w-0 truncate leading-tight">
+                        <span class="shrink-0 font-medium">${formatSize(item.size)}</span>
+                        ${compactTimeText ? `<span class="opacity-45 shrink-0">·</span><span class="truncate" title="${safeFullTime}">${this.escapeHtml(compactTimeText)}</span>` : ''}
+                    </div>
                 </div>
 
                 <!-- Action Button -->
-                <div class="flex-shrink-0 sm:col-span-2 md:col-span-2 lg:col-span-2 flex items-center justify-end gap-0.5 md:gap-2">
-                    <div class="hidden lg:block text-xs text-right pr-2 font-mono t-text-muted shrink-0 mr-1">
-                        ${formatSize(item.size)}
-                    </div>
+                <div class="flex-shrink-0 flex items-center justify-end gap-0.5 md:gap-1.5">
                     ${(isUnindexed || this.enableReMapping) ? `
                         <button data-lm-action="manual" data-lm-index="${index}"
                                 class="hidden sm:flex w-8 h-8 md:w-7 md:h-7 items-center justify-center rounded-full bg-emerald-500 text-white hover:bg-emerald-600 transition-all shadow-sm shrink-0" title="手动关联">
@@ -1716,7 +1768,7 @@ window.LocalMusicManager = {
         const songInfo = item?.songInfo || {};
         const meta = songInfo.meta || item?.meta || {};
         const source = String(songInfo.source || item?.source || meta.source || '').trim().toLowerCase();
-        if (!source || source === 'unknown' || source === 'local' || source === 'temp') return null;
+        if (!new Set(['tx', 'wy', 'kg', 'kw', 'mg']).has(source)) return null;
 
         const prefix = `${source}_`;
         const candidates = [
@@ -1842,8 +1894,8 @@ window.LocalMusicManager = {
         // or directly supply local URL
         const songInfo = {
             ...item.songInfo,
-            // Reconstruct full URL locally
-            url: localMusicBrowseUrl(`/api/music/cache/file/${encodeURIComponent(username)}/${encodeURIComponent(item.filename)}?folder=${item.folder}`),
+            // Reconstruct full URL locally (使用 query 参数避免多层子目录 %2F 在反代 400/404 与公开用户 401)
+            url: localMusicBrowseUrl(`/api/music/cache/file?user=${encodeURIComponent(username)}&filename=${encodeURIComponent(item.filename)}&folder=${encodeURIComponent(item.folder || 'cache')}`),
             pic: localMusicBrowseUrl(`/api/music/cache/cover?filename=${encodeURIComponent(item.filename)}&user=${encodeURIComponent(username)}`),
             isLocal: true,
             folder: item.folder,
@@ -1857,7 +1909,7 @@ window.LocalMusicManager = {
         // We might want to construct a playlist of local tracks.
         const playlist = this.displayData.map(d => ({
             ...d.songInfo,
-            url: localMusicBrowseUrl(`/api/music/cache/file/${encodeURIComponent(username)}/${encodeURIComponent(d.filename)}?folder=${d.folder}`),
+            url: localMusicBrowseUrl(`/api/music/cache/file?user=${encodeURIComponent(username)}&filename=${encodeURIComponent(d.filename)}&folder=${encodeURIComponent(d.folder || 'cache')}`),
             pic: localMusicBrowseUrl(`/api/music/cache/cover?filename=${encodeURIComponent(d.filename)}&user=${encodeURIComponent(username)}`),
             isLocal: true,
             folder: d.folder,
@@ -2118,31 +2170,21 @@ window.LocalMusicManager = {
             return;
         }
 
-        let targetEntries = [...selectedEntries];
-        let skipCount = 0;
-
-        // [Constraint Check] 识别在 'music' 目录下的子目录歌曲
-        // 移动（下载 -> 缓存）时，缓存目录不支持子目录结构
-        if (this.filterFolder === 'music') {
-            targetEntries = selectedEntries.filter(item => {
-                const hasSub = item && item.subPath && item.subPath !== '';
-                if (hasSub) skipCount++;
-                return !hasSub;
-            });
-        }
-
+        const targetEntries = [...selectedEntries];
         const targetFilenames = targetEntries.map(item => item.filename);
+        const cacheCount = selectedEntries.filter(item => item && item.folder === 'cache').length;
+        const musicCount = selectedEntries.filter(item => item && item.folder === 'music').length;
+        const hasManualSubPath = selectedEntries.some(item => item && item.folder === 'music' && item.manualSubPath === true);
 
-        if (targetFilenames.length === 0) {
-            if (skipCount > 0) {
-                if (typeof showError === 'function') showError(`选中的 ${skipCount} 个文件均包含分类，缓存目录不支持分类，无法移动`);
-            }
-            return;
-        }
-
-        let confirmMsg = `确定要将选中的 ${targetFilenames.length} 个文件在 下载目录 与 缓存目录 之间互相转移吗?`;
-        if (skipCount > 0) {
-            confirmMsg += `\n提示：选中的歌曲中有 ${skipCount} 首带分类，将无法移动到缓存目录，操作时将自动跳过。`;
+        let confirmMsg = '';
+        if (cacheCount > 0 && musicCount === 0) {
+            confirmMsg = `确定将选中的 ${cacheCount} 个缓存文件移入「下载目录」吗？移入后将自动按当前下载子目录模板与命名规则归档。`;
+        } else if (musicCount > 0 && cacheCount === 0) {
+            confirmMsg = hasManualSubPath
+                ? `选中的 ${musicCount} 个下载文件包含手动分类目录中的曲目，移入「缓存目录」将扁平化移除原分类，是否继续？`
+                : `确定将选中的 ${musicCount} 个下载文件移入「缓存目录」吗？移入后将在缓存根目录扁平存放。`;
+        } else {
+            confirmMsg = `确定将选中的 ${targetFilenames.length} 个文件在下载目录与缓存目录之间转移吗？（移入下载目录将按当前模板自动归档与重命名，移入缓存目录将扁平化存放）`;
         }
 
         if (typeof showSelect === 'function') {
@@ -2237,12 +2279,19 @@ window.LocalMusicManager = {
         };
     },
 
-    saveFileToDevice(item) {
+    async saveFileToDevice(item) {
+        if (typeof window.ensureDownloadSession === 'function') {
+            try {
+                await window.ensureDownloadSession();
+            } catch (e) {
+                console.warn('[LocalMusic] ensureDownloadSession failed:', e);
+            }
+        }
         const username = this.getCurrentUsername();
-        const url = localMusicBrowseUrl(`/api/music/cache/file/${encodeURIComponent(username)}/${encodeURIComponent(item.filename)}?folder=${item.folder}`);
+        const url = localMusicBrowseUrl(`/api/music/cache/file?user=${encodeURIComponent(username)}&filename=${encodeURIComponent(item.filename)}&folder=${encodeURIComponent(item.folder || 'cache')}`);
         const a = document.createElement('a');
         a.href = url;
-        a.download = item.filename;
+        a.download = item.filename.split('/').pop() || item.filename;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -2271,6 +2320,50 @@ window.LocalMusicManager = {
 
         if (typeof showInfo === 'function') showInfo(`已开始下载 ${targets.length} 个文件到设备`);
         this.deselectAll();
+    },
+
+    getManualWriteOptions() {
+        const renameEl = document.getElementById('manual-write-rename');
+        const tagsEl = document.getElementById('manual-write-tags');
+        const coverEl = document.getElementById('manual-write-cover');
+        const lyricEl = document.getElementById('manual-write-lyric');
+        const opts = {
+            renameFile: renameEl ? Boolean(renameEl.checked) : true,
+            writeTags: tagsEl ? Boolean(tagsEl.checked) : true,
+            writeCover: coverEl ? Boolean(coverEl.checked) : true,
+            writeLyric: lyricEl ? Boolean(lyricEl.checked) : true,
+        };
+        try { localStorage.setItem('lx_manual_link_write_options', JSON.stringify(opts)); } catch { /* ignore */ }
+        return opts;
+    },
+
+    syncManualWriteOptions() {
+        let opts = { renameFile: true, writeTags: true, writeCover: true, writeLyric: true };
+        try {
+            const raw = localStorage.getItem('lx_manual_link_write_options');
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                opts = {
+                    renameFile: parsed.renameFile !== false,
+                    writeTags: parsed.writeTags !== false,
+                    writeCover: parsed.writeCover !== false,
+                    writeLyric: parsed.writeLyric !== false,
+                };
+            }
+        } catch { /* ignore */ }
+        const map = {
+            'manual-write-rename': opts.renameFile,
+            'manual-write-tags': opts.writeTags,
+            'manual-write-cover': opts.writeCover,
+            'manual-write-lyric': opts.writeLyric,
+        };
+        for (const [id, checked] of Object.entries(map)) {
+            const el = document.getElementById(id);
+            if (el) {
+                el.checked = checked;
+                el.onchange = () => this.getManualWriteOptions();
+            }
+        }
     },
 
     async openManualIndexModal(indexOrItem) {
@@ -2309,6 +2402,14 @@ window.LocalMusicManager = {
             input.value = defaultSearch.trim();
         }
 
+        // 同步手动关联平台下拉框中的已启用扩展源并绑定切换自动搜索
+        this.syncManualSourceSelect();
+        this.syncManualWriteOptions();
+        this.updateManualSortButtons();
+
+        const statusBar = document.getElementById('manual-index-status-bar');
+        if (statusBar) statusBar.classList.add('hidden');
+
         if (modal) {
             console.log('[ManualIndex] Modifying modal styles for visibility');
             // 确保移除所有可能导致残留隐藏的属性
@@ -2323,8 +2424,10 @@ window.LocalMusicManager = {
                 // 移除旧监听器防止重复
                 resContainer.onscroll = null;
                 resContainer.onscroll = () => {
-                    if (this.isManualSearching) return;
-                    // 距离底部 50px 时触发
+                    if (this.isManualSearching || this._manualHasMore === false) return;
+                    if (!this.currentManualResults || this.currentManualResults.length === 0) return;
+                    // 仅当内容确实可滚动且接近底部时才触发翻页
+                    if (resContainer.scrollHeight <= resContainer.clientHeight + 10) return;
                     if (resContainer.scrollTop + resContainer.clientHeight >= resContainer.scrollHeight - 50) {
                         this.doManualSearch(this.currentManualPage + 1);
                     }
@@ -2350,9 +2453,164 @@ window.LocalMusicManager = {
         }
     },
 
+    getManualSourceDisplayName(source) {
+        const s = String(source || 'tx').toLowerCase();
+        const fallbackMap = {
+            tx: '腾讯音乐',
+            wy: '网易音乐',
+            kg: '酷狗音乐',
+            kw: '酷我音乐',
+            mg: '咪咕音乐',
+            apple: 'Apple Music',
+            deezer: 'Deezer',
+            ytm: 'YouTube Music',
+            qishui: '汽水音乐',
+            spotify: 'Spotify'
+        };
+        const sourceSelect = document.getElementById('manual-index-source-select');
+        const matchedOpt = sourceSelect ? Array.from(sourceSelect.options).find(o => o.value === s) : null;
+        const baseName = matchedOpt?.textContent?.trim() || fallbackMap[s] || s.toUpperCase();
+        if (s === 'apple') {
+            const country = String(window.settings?.appleSearchCountry || 'us').toUpperCase();
+            return `${baseName} (${country})`;
+        }
+        return baseName;
+    },
+
+    syncManualSourceSelect() {
+        const sourceSelect = document.getElementById('manual-index-source-select');
+        if (!sourceSelect) return;
+
+        let savedSource = '';
+        try { savedSource = localStorage.getItem('lm_manual_index_source') || ''; } catch (_) { }
+        const preferredValue = savedSource || sourceSelect.value || 'tx';
+
+        const oldGroup = sourceSelect.querySelector('optgroup[data-extended-sources="1"]');
+        if (oldGroup) oldGroup.remove();
+
+        const ext = window.ExtendedSearch;
+        const s = window.settings || {};
+        if (ext && s.enableExtendedSearch !== false) {
+            const enabledMap = (s.extendedSearchSources && typeof s.extendedSearchSources === 'object') ? s.extendedSearchSources : {};
+            const catalog = Array.isArray(ext.state?.sources) && ext.state.sources.length ? ext.state.sources : (ext.DEFAULT_CATALOG || []);
+            const items = catalog.filter(it => it && it.id !== 'local' && enabledMap[it.id] !== false && it.available !== false);
+            if (items.length) {
+                const group = document.createElement('optgroup');
+                group.label = '扩展搜索源';
+                group.dataset.extendedSources = '1';
+                for (const it of items) {
+                    const opt = document.createElement('option');
+                    opt.value = it.id;
+                    opt.textContent = it.name || it.id;
+                    group.appendChild(opt);
+                }
+                sourceSelect.appendChild(group);
+            }
+        }
+
+        const hasPreferred = Array.from(sourceSelect.options).some(o => o.value === preferredValue);
+        sourceSelect.value = hasPreferred ? preferredValue : 'tx';
+        window.CustomSelectManager?.syncUI?.(sourceSelect);
+
+        sourceSelect.onchange = () => this.onManualSourceChange();
+    },
+
+    onManualSourceChange() {
+        const sourceSelect = document.getElementById('manual-index-source-select');
+        const source = (sourceSelect ? sourceSelect.value : '') || 'tx';
+        try { localStorage.setItem('lm_manual_index_source', source); } catch (_) { }
+
+        const input = document.getElementById('manual-index-search-input');
+        const keyword = input ? input.value.trim() : '';
+        if (this.manualIndexTargetItem && keyword) {
+            this.doManualSearch(1);
+        }
+    },
+
+    getManualSortMode() {
+        if (!this._manualSortMode) {
+            try {
+                const saved = localStorage.getItem('lm_manual_index_sort');
+                this._manualSortMode = saved === 'original' ? 'original' : 'duration';
+            } catch (_) {
+                this._manualSortMode = 'duration';
+            }
+        }
+        return this._manualSortMode;
+    },
+
+    setManualSortMode(mode) {
+        const nextMode = mode === 'original' ? 'original' : 'duration';
+        this._manualSortMode = nextMode;
+        try { localStorage.setItem('lm_manual_index_sort', nextMode); } catch (_) { }
+        this.updateManualSortButtons();
+        if (this.currentManualResults && this.currentManualResults.length > 0) {
+            this.renderManualSearchResults(this.currentManualResults);
+        }
+    },
+
+    updateManualSortButtons() {
+        const mode = this.getManualSortMode();
+        const durBtn = document.getElementById('manual-sort-duration-btn');
+        const origBtn = document.getElementById('manual-sort-original-btn');
+        const activeCls = ['bg-emerald-500/15', 'text-emerald-600', 'dark:text-emerald-400', 'border-emerald-500/40'];
+        const idleCls = ['t-bg-main', 't-text-muted', 't-border-main', 'hover:t-text-main'];
+        const apply = (el, active) => {
+            if (!el) return;
+            el.classList.remove(...activeCls, ...idleCls);
+            el.classList.add(...(active ? activeCls : idleCls));
+        };
+        apply(durBtn, mode === 'duration');
+        apply(origBtn, mode === 'original');
+    },
+
+    updateManualStatusBar({ source, total, matchedCount = 0, loading = false } = {}) {
+        const bar = document.getElementById('manual-index-status-bar');
+        const info = document.getElementById('manual-index-status-info');
+        if (!bar || !info) return;
+
+        bar.classList.remove('hidden');
+        this.updateManualSortButtons();
+
+        const sourceLabel = this.escapeHtml(this.getManualSourceDisplayName(source));
+        if (loading) {
+            info.innerHTML = `
+                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-semibold shrink-0">${sourceLabel}</span>
+                <span class="inline-flex items-center gap-1.5 truncate"><i class="fas fa-circle-notch fa-spin text-emerald-500 text-[10px]"></i>正在搜索...</span>
+            `;
+            return;
+        }
+
+        const countText = total > 0 ? `已加载 ${total} 条结果` : '暂无结果';
+        const matchPart = matchedCount > 0
+            ? `<span class="text-emerald-600 dark:text-emerald-400 font-semibold shrink-0">· ${matchedCount} 条时长匹配</span>`
+            : '';
+        info.innerHTML = `
+            <span class="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-semibold shrink-0">${sourceLabel}</span>
+            <span class="truncate">${countText}</span>
+            ${matchPart}
+        `;
+    },
+
+    resetManualIdentifyButton() {
+        const btn = document.getElementById('btn-manual-identify');
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = '<i class="fas fa-fingerprint text-xs"></i><span class="hidden sm:inline">指纹</span>';
+            btn.classList.remove('opacity-50', 'cursor-not-allowed');
+        }
+    },
+
     closeManualIndexModal() {
         const modal = document.getElementById('modal-manual-index');
         const content = document.getElementById('modal-manual-index-content');
+        if (this._manualSearchAbortController) {
+            try { this._manualSearchAbortController.abort(); } catch (_) { }
+            this._manualSearchAbortController = null;
+        }
+        this._manualSearchSeq = (this._manualSearchSeq || 0) + 1;
+        this.isManualSearching = false;
+
         if (content) {
             content.classList.add('scale-95', 'opacity-0');
             content.classList.remove('scale-100', 'opacity-100');
@@ -2362,24 +2620,22 @@ window.LocalMusicManager = {
                 modal.classList.add('hidden');
                 modal.style.display = 'none';
             }
+            const statusBar = document.getElementById('manual-index-status-bar');
+            if (statusBar) statusBar.classList.add('hidden');
+
             const resultsContainer = document.getElementById('manual-index-results');
             if (resultsContainer) {
                 resultsContainer.innerHTML = `
-                    <div class="flex flex-col items-center justify-center h-full opacity-30 mt-10">
-                        <i class="fas fa-magnifying-glass text-6xl mb-4"></i>
-                        <p class="text-sm font-bold tracking-wider">搜索在线歌曲以建立关联</p>
+                    <div class="flex flex-col items-center justify-center h-full opacity-40 py-10">
+                        <i class="fas fa-magnifying-glass text-4xl mb-3"></i>
+                        <p class="text-xs font-semibold tracking-wider">搜索在线歌曲以建立关联</p>
                     </div>`;
             }
             this.manualIndexTargetItem = null;
             this.currentManualResults = [];
+            this._manualHasMore = true;
 
-            // Reset identify button
-            const btn = document.getElementById('btn-manual-identify');
-            if (btn) {
-                btn.disabled = false;
-                btn.innerHTML = '<i class="fas fa-fingerprint text-xl"></i>';
-                btn.classList.remove('opacity-50', 'cursor-not-allowed');
-            }
+            this.resetManualIdentifyButton();
         }, 300);
     },
 
@@ -2390,7 +2646,7 @@ window.LocalMusicManager = {
         const btn = document.getElementById('btn-manual-identify');
         if (btn) {
             btn.disabled = true;
-            btn.innerHTML = '<i class="fas fa-circle-notch fa-spin text-xl"></i>';
+            btn.innerHTML = '<i class="fas fa-circle-notch fa-spin text-xs"></i><span class="hidden sm:inline">识别中</span>';
             btn.classList.add('opacity-50', 'cursor-not-allowed');
         }
 
@@ -2398,7 +2654,10 @@ window.LocalMusicManager = {
             const username = this.getCurrentUsername();
             const authToken = (window.getUserAuthHeaders ? window.getUserAuthHeaders()['x-user-token'] : null) || localStorage.getItem('lx_user_token') || '';
 
-            const resp = await fetch('/api/music/identify', {
+            const identifyUrl = typeof this.localMusicBrowseUrl === 'function'
+                ? this.localMusicBrowseUrl('/api/music/identify')
+                : '/api/music/identify';
+            const resp = await fetch(identifyUrl, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -2415,7 +2674,7 @@ window.LocalMusicManager = {
                 if (searchInput) {
                     searchInput.value = `${bestMatch.singer} - ${bestMatch.name}`;
                     // Trigger search
-                    this.doManualSearch();
+                    this.doManualSearch(1);
                 }
                 const scorePct = Math.round(bestMatch.score * 100);
                 if (typeof showInfo === 'function') showInfo(`特征识别成功: ${bestMatch.singer} - ${bestMatch.name} (置信度: ${scorePct}%)`);
@@ -2426,16 +2685,12 @@ window.LocalMusicManager = {
             console.error('[Identify] Failed:', e);
             if (typeof showInfo === 'function') showInfo('识别失败: ' + e.message);
         } finally {
-            if (btn) {
-                btn.disabled = false;
-                btn.innerHTML = '<i class="fas fa-fingerprint text-xl"></i>';
-                btn.classList.remove('opacity-50', 'cursor-not-allowed');
-            }
+            this.resetManualIdentifyButton();
         }
     },
 
     async doManualSearch(page = 1) {
-        if (this.isManualSearching) return;
+        if (page > 1 && (this.isManualSearching || this._manualHasMore === false)) return;
 
         const input = document.getElementById('manual-index-search-input');
         const keyword = input ? input.value.trim() : '';
@@ -2446,79 +2701,145 @@ window.LocalMusicManager = {
 
         if (!keyword) return;
 
-        this.currentManualPage = page;
-        this.isManualSearching = true;
+        // 发起新搜索（第 1 页）时主动中止上一条未完成的请求，避免切源/改关键词被卡住或串台
+        if (page === 1 && this._manualSearchAbortController) {
+            try { this._manualSearchAbortController.abort(); } catch (_) { }
+        }
+        const controller = new AbortController();
+        this._manualSearchAbortController = controller;
+        const reqSeq = (this._manualSearchSeq || 0) + 1;
+        this._manualSearchSeq = reqSeq;
 
-        const origBtnHtml = btn ? btn.innerHTML : '搜索';
+        this.currentManualPage = page;
+        this.currentManualSource = source;
+        this.isManualSearching = true;
+        if (page === 1) {
+            this._manualHasMore = true;
+        }
+
         if (btn) {
             btn.disabled = true;
             btn.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i>';
         }
 
+        const sourceDisplayName = this.getManualSourceDisplayName(source);
         console.log('[ManualIndex] Searching for:', keyword, 'on source:', source, 'page:', page);
 
-        if (page === 1 && container) {
+        if (page === 1) {
             this.currentManualResults = [];
-            container.innerHTML = `
-                <div class="flex flex-col items-center justify-center h-full py-20 animate-fade-in">
-                    <div class="music-visualizer-loader mb-12">
-                        <div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div>
-                    </div>
-                    <div class="text-center">
-                        <p class="text-xl t-text-main font-black tracking-[0.2em] mb-2 uppercase">Searching ${source}</p>
-                        <div class="flex items-center justify-center gap-2 text-emerald-500 font-bold mb-4">
-                            <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping"></span>
-                            <span class="text-sm">正在请求第 ${page} 页</span>
+            this.updateManualStatusBar({ source, total: 0, loading: true });
+            if (container) {
+                container.scrollTop = 0;
+                container.innerHTML = `
+                    <div class="flex flex-col items-center justify-center h-full py-16 animate-fade-in">
+                        <div class="music-visualizer-loader mb-10">
+                            <div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div>
                         </div>
-                    </div>
-                </div>`;
+                        <div class="text-center">
+                            <p class="text-base t-text-main font-bold tracking-wide mb-1.5">正在搜索 ${this.escapeHtml(sourceDisplayName)}</p>
+                            <div class="flex items-center justify-center gap-2 text-emerald-500 font-medium text-xs">
+                                <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping"></span>
+                                <span>关键词「${this.escapeHtml(keyword)}」</span>
+                            </div>
+                        </div>
+                    </div>`;
+            }
+        } else if (container) {
+            const oldLoader = document.getElementById('manual-index-load-more');
+            if (oldLoader) oldLoader.remove();
+            container.insertAdjacentHTML('beforeend', `
+                <div id="manual-index-load-more" class="flex items-center justify-center gap-2 py-3 text-xs t-text-muted">
+                    <i class="fas fa-circle-notch fa-spin text-emerald-500"></i>
+                    <span>正在加载第 ${page} 页...</span>
+                </div>
+            `);
         }
 
         try {
-            const url = `/api/music/search?name=${encodeURIComponent(keyword)}&source=${source}&page=${page}&limit=20`;
+            const extraParams = window.ExtendedSearch?.buildExtraQueryParams?.(source)
+                || (source === 'apple' ? `&appleCountry=${encodeURIComponent(window.settings?.appleSearchCountry || 'us')}` : '');
+            const url = `/api/music/search?name=${encodeURIComponent(keyword)}&source=${encodeURIComponent(source)}&page=${page}&limit=20${extraParams}`;
             const res = await fetchLocalMusic(url, {
+                signal: controller.signal,
                 headers: window.getUserAuthHeaders ? window.getUserAuthHeaders() : {}
             });
 
+            if (reqSeq !== this._manualSearchSeq || !this.manualIndexTargetItem) return;
             if (!res.ok) throw new Error(`Status: ${res.status}`);
             const result = await res.json();
+            if (reqSeq !== this._manualSearchSeq || !this.manualIndexTargetItem) return;
 
             let newList = [];
             if (Array.isArray(result)) newList = result;
             else if (result.success && result.data && result.data.list) newList = result.data.list;
             else if (result.list) newList = result.list;
 
-            if (newList && newList.length > 0) {
+            newList = (newList || []).map(item => (item && !item.source ? { ...item, source } : item));
+            const serverHasMore = typeof result?.hasMore === 'boolean'
+                ? result.hasMore
+                : (typeof result?.data?.hasMore === 'boolean' ? result.data.hasMore : newList.length >= 20);
+            this._manualHasMore = serverHasMore && newList.length > 0;
+
+            if (newList.length > 0) {
                 // 如果是第1页则替换，否则追加
                 if (page === 1) {
                     this.currentManualResults = newList;
                 } else {
                     // 去重合并
-                    const existingIds = new Set(this.currentManualResults.map(r => String(r.id || r.songmid)));
-                    const filteredNew = newList.filter(n => !existingIds.has(String(n.id || n.songmid)));
+                    const existingIds = new Set(this.currentManualResults.map(r => String(r.id || r.songmid || `${r.name}-${r.singer}`)));
+                    const filteredNew = newList.filter(n => !existingIds.has(String(n.id || n.songmid || `${n.name}-${n.singer}`)));
                     this.currentManualResults = [...this.currentManualResults, ...filteredNew];
-                    if (filteredNew.length === 0 && page > 1) {
-                        if (typeof showInfo === 'function') showInfo('已经到底啦');
+                    if (filteredNew.length === 0) {
+                        this._manualHasMore = false;
                     }
                 }
                 this.renderManualSearchResults(this.currentManualResults);
             } else {
+                this._manualHasMore = false;
                 if (page === 1 && container) {
-                    container.innerHTML = `<div class="text-center py-20 opacity-50 font-bold">未找到相关结果</div>`;
-                } else if (page > 1) {
-                    if (typeof showInfo === 'function') showInfo('没有更多搜索结果了');
+                    this.updateManualStatusBar({ source, total: 0, matchedCount: 0 });
+                    container.innerHTML = `
+                        <div class="flex flex-col items-center justify-center h-full py-16 text-center opacity-70">
+                            <i class="fas fa-magnifying-glass text-3xl mb-3 t-text-muted opacity-50"></i>
+                            <p class="text-sm font-bold t-text-main">在 ${this.escapeHtml(sourceDisplayName)} 未找到相关结果</p>
+                            <p class="text-xs t-text-muted mt-1">试试缩短关键词或切换其他搜索源</p>
+                        </div>`;
+                } else {
+                    const loader = document.getElementById('manual-index-load-more');
+                    if (loader) loader.remove();
+                    if (this.currentManualResults.length > 0) {
+                        this.renderManualSearchResults(this.currentManualResults);
+                    }
                 }
             }
         } catch (e) {
+            if (e?.name === 'AbortError' || reqSeq !== this._manualSearchSeq) return;
             console.error('[ManualIndex] Search failed:', e);
+            const loader = document.getElementById('manual-index-load-more');
+            if (loader) loader.remove();
             if (page === 1 && container) {
-                container.innerHTML = `<div class="text-center py-20 text-red-500 font-bold">搜索失败: ${e.message}</div>`;
+                this.updateManualStatusBar({ source, total: 0, matchedCount: 0 });
+                const reason = typeof window.formatErrorReason === 'function'
+                    ? window.formatErrorReason(e, '请检查网络连接或尝试切换其他音源')
+                    : (e.message || '请检查网络连接或尝试切换其他音源');
+                container.innerHTML = typeof window.renderErrorState === 'function'
+                    ? window.renderErrorState({
+                        title: `${sourceDisplayName} 搜索失败`,
+                        subtitle: reason,
+                        retryOnClick: 'window.LocalMusicManager?.doManualSearch?.(1)',
+                        wrapperClass: 'py-12 px-4'
+                    })
+                    : `<div class="text-center py-20 text-red-500 font-bold">搜索失败: ${this.escapeHtml(reason)}</div>`;
+            } else if (typeof showError === 'function') {
+                showError(`加载第 ${page} 页失败: ${e.message || '网络异常'}`);
             }
         } finally {
-            this.isManualSearching = false;
-            if (btn) {
-                btn.disabled = false;
-                btn.innerHTML = origBtnHtml;
+            if (reqSeq === this._manualSearchSeq) {
+                this.isManualSearching = false;
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerHTML = '搜索';
+                }
             }
         }
     },
@@ -2529,55 +2850,75 @@ window.LocalMusicManager = {
 
         const targetInterval = this.manualIndexTargetItem.interval;
         const targetSecs = this.parseInterval(targetInterval);
+        const sortMode = this.getManualSortMode();
 
-        // 排序逻辑：时长匹配的排在前面
-        const sortedResults = [...results].sort((a, b) => {
-            const aSecs = this.parseInterval(a.interval);
-            const bSecs = this.parseInterval(b.interval);
-            const aDiff = targetSecs > 0 ? Math.abs(aSecs - targetSecs) : 999;
-            const bDiff = targetSecs > 0 ? Math.abs(bSecs - targetSecs) : 999;
+        let matchedCount = 0;
+        const indexedResults = results.map((item, originalIdx) => {
+            const itemSecs = this.parseInterval(item.interval);
+            const isMatch = targetSecs > 0 && itemSecs > 0 && Math.abs(itemSecs - targetSecs) <= 3;
+            if (isMatch) matchedCount++;
+            return { item, originalIdx, isMatch };
+        });
 
-            if (aDiff <= 3 && bDiff > 3) return -1;
-            if (bDiff <= 3 && aDiff > 3) return 1;
-            return 0;
+        // 排序逻辑：根据用户选择的模式决定是否将时长匹配项置顶
+        const displayResults = sortMode === 'duration'
+            ? [...indexedResults].sort((a, b) => {
+                if (a.isMatch && !b.isMatch) return -1;
+                if (!a.isMatch && b.isMatch) return 1;
+                return a.originalIdx - b.originalIdx;
+            })
+            : indexedResults;
+
+        const activeSource = this.currentManualSource || results[0]?.source || 'tx';
+        this.updateManualStatusBar({
+            source: activeSource,
+            total: results.length,
+            matchedCount
         });
 
         let html = '';
-        sortedResults.forEach((item) => {
-            const itemSecs = this.parseInterval(item.interval);
-            const isMatch = targetSecs > 0 && Math.abs(itemSecs - targetSecs) <= 3;
-
-            // 找到原始索引
-            const originalIdx = results.findIndex(r => r === item);
+        displayResults.forEach(({ item, originalIdx, isMatch }) => {
+            const safeName = this.escapeHtml(item.name || '未知歌曲');
+            const safeSinger = this.escapeHtml(item.singer || '未知歌手');
+            const safeAlbum = this.escapeHtml(item.albumName || '未知专辑');
+            const safeSource = this.escapeHtml(String(item.source || activeSource).toUpperCase());
+            const safeInterval = this.escapeHtml(item.interval || '--:--');
 
             html += `
-                <div class="flex items-center p-3 md:p-4 t-bg-main border t-border-main rounded-2xl md:rounded-3xl hover:border-emerald-400 group transition-all shadow-sm">
-                    <div class="w-12 h-12 rounded-xl overflow-hidden mr-4 flex-shrink-0 bg-gray-100 dark:bg-gray-800 border t-border-main">
+                <div class="flex items-center p-3 md:p-3.5 t-bg-main border ${isMatch ? 'border-emerald-500/35' : 't-border-main'} rounded-2xl hover:border-emerald-400 group transition-all shadow-sm">
+                    <div class="w-12 h-12 rounded-xl overflow-hidden mr-3.5 flex-shrink-0 bg-gray-100 dark:bg-gray-800 border t-border-main">
                         ${window.CoverPlaceholder?.renderImg
                             ? window.CoverPlaceholder.renderImg({ src: item.img, title: item.name, width: 120, height: 120, compact: true, className: 'w-full h-full object-cover' })
-                            : `<img src="${item.img || '/music/assets/logo.svg'}" onerror="this.src='/music/assets/logo.svg'" loading="lazy" class="w-full h-full object-cover">`}
+                            : `<img src="${this.escapeAttr(item.img || '/music/assets/logo.svg')}" onerror="this.src='/music/assets/logo.svg'" loading="lazy" class="w-full h-full object-cover">`}
                     </div>
-                    <div class="flex-1 min-w-0 mr-4">
-                        <div class="font-bold t-text-main text-sm md:text-base truncate group-hover:text-emerald-500 transition-colors">${item.name}</div>
-                        <div class="text-[11px] t-text-muted truncate mt-0.5 font-medium">${item.singer} · ${item.albumName || '未知专辑'}</div>
+                    <div class="flex-1 min-w-0 mr-3">
+                        <div class="flex items-center gap-1.5 min-w-0">
+                            <span class="font-bold t-text-main text-sm md:text-base truncate group-hover:text-emerald-500 transition-colors">${safeName}</span>
+                            ${isMatch ? '<span class="px-1.5 py-0.5 text-[10px] font-semibold rounded-md bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 shrink-0 leading-none">时长匹配</span>' : ''}
+                        </div>
+                        <div class="text-[11px] t-text-muted truncate mt-0.5 font-medium">${safeSinger} · ${safeAlbum}</div>
                     </div>
-                    <div class="text-right mr-5 flex-shrink-0">
-                        <div class="text-[10px] uppercase font-black t-text-muted opacity-30 tracking-widest mb-0.5">${item.source}</div>
-                        <div class="text-[11px] font-mono font-bold ${isMatch ? 'text-emerald-500 bg-emerald-50 dark:bg-emerald-500/15 px-1.5 py-0.5 rounded-lg' : 't-text-main'}">${item.interval || '--:--'}</div>
+                    <div class="text-right mr-4 flex-shrink-0">
+                        <div class="text-[10px] uppercase font-black t-text-muted opacity-50 tracking-wider mb-0.5">${safeSource}</div>
+                        <div class="text-[11px] font-mono font-bold ${isMatch ? 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded-lg' : 't-text-main'}">${safeInterval}</div>
                     </div>
                     <div class="flex items-center gap-2 flex-shrink-0">
                         <button onclick="window.LocalMusicManager.addManualResultToPlaylist(${originalIdx})"
-                            class="w-10 h-10 flex items-center justify-center rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-500 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 border border-emerald-100 dark:border-emerald-500/30 transition-all active:scale-95" title="添加到歌单">
+                            class="w-9 h-9 flex items-center justify-center rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-500 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 border border-emerald-100 dark:border-emerald-500/30 transition-all active:scale-95" title="添加到歌单">
                             <i class="fas fa-plus text-xs"></i>
                         </button>
                         <button onclick="window.LocalMusicManager.linkItem(${originalIdx})"
-                            class="px-6 py-2.5 ${isMatch ? 'bg-emerald-500 hover:bg-emerald-600 text-white shadow-emerald-500/20' : 't-bg-track hover:t-bg-item-hover t-text-main border t-border-main'} font-bold text-xs rounded-xl shadow-lg transition-all active:scale-95">
+                            class="px-5 py-2 ${isMatch ? 'bg-emerald-500 hover:bg-emerald-600 text-white shadow-emerald-500/20' : 't-bg-track hover:t-bg-item-hover t-text-main border t-border-main'} font-bold text-xs rounded-xl shadow-sm transition-all active:scale-95">
                             关联
                         </button>
                     </div>
                 </div>
             `;
         });
+
+        if (results.length > 0 && this._manualHasMore === false) {
+            html += `<div class="text-center py-2.5 text-[11px] t-text-muted opacity-60">已加载全部 ${results.length} 条结果</div>`;
+        }
 
         container.innerHTML = html || `<div class="text-center py-20 opacity-50 font-bold">未找到搜索结果</div>`;
     },
@@ -2619,7 +2960,8 @@ window.LocalMusicManager = {
                 body: JSON.stringify({
                     filename: this.manualIndexTargetItem.filename,
                     folder: this.manualIndexTargetItem.folder,
-                    songInfo: onlineItem
+                    songInfo: onlineItem,
+                    writeOptions: this.getManualWriteOptions()
                 })
             });
 
@@ -2656,7 +2998,10 @@ window.LocalMusicManager = {
             const username = this.getCurrentUsername();
             const authToken = (window.getUserAuthHeaders ? window.getUserAuthHeaders()['x-user-token'] : null) || localStorage.getItem('lx_user_token') || '';
 
-            const resp = await fetch('/api/music/identify', {
+            const identifyUrl = typeof this.localMusicBrowseUrl === 'function'
+                ? this.localMusicBrowseUrl('/api/music/identify')
+                : '/api/music/identify';
+            const resp = await fetch(identifyUrl, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -2720,7 +3065,10 @@ window.LocalMusicManager = {
 
     async searchSingleSource(text, source) {
         try {
-            const res = await fetch(`/api/music/search?name=${encodeURIComponent(text)}&source=${source}&page=1&limit=10`, {
+            const extra = source === 'apple'
+                ? `&appleCountry=${encodeURIComponent(window.settings?.appleSearchCountry || 'us')}`
+                : '';
+            const res = await fetch(`/api/music/search?name=${encodeURIComponent(text)}&source=${source}&page=1&limit=10${extra}`, {
                 headers: window.getUserAuthHeaders ? window.getUserAuthHeaders() : {}
             });
             const result = await res.json();
@@ -2744,19 +3092,63 @@ window.LocalMusicManager = {
         return parseInt(str) || 0;
     },
 
+    ensureDownloadFolderFilter(noticeText = '已自动切换位置为「下载」目录', applyNow = false) {
+        if (this.filterFolder === 'music') return false;
+        this.filterFolder = 'music';
+        const folderEl = document.getElementById('lm-folder-select');
+        if (folderEl) {
+            folderEl.value = 'music';
+            this._syncSelectActive('lm-folder-select');
+            if (window.CustomSelectManager && typeof window.CustomSelectManager.syncUI === 'function') {
+                window.CustomSelectManager.syncUI(folderEl);
+            }
+        }
+        if (applyNow) {
+            this.applyFilters();
+            if (typeof window.updateSyncDownloadBtnVisibility === 'function') {
+                window.updateSyncDownloadBtnVisibility();
+            }
+        }
+        if (noticeText && typeof showInfo === 'function') {
+            showInfo(noticeText);
+        }
+        return true;
+    },
+
     async openSubPathModal(mode = 'filter') {
         if (this.filterFolder !== 'music') {
-            if (typeof showInfo === 'function') showInfo('请先在筛选中选择“下载”目录');
-            return;
+            this.ensureDownloadFolderFilter('已自动切换位置为「下载」目录', true);
         }
         this.subPathModalMode = mode;
         const modal = document.getElementById('subpath-select-modal');
         const content = document.getElementById('subpath-select-modal-content');
         if (!modal || !content) return;
 
-        // Update modal title based on mode
-        const title = modal.querySelector('h3');
-        if (title) title.innerText = mode === 'categorize' ? '移动到分类' : '选择子目录';
+        // 拷贝当前已生效的目录筛选状态到 pending 待确认态
+        this.pendingSubPaths = new Set(this.selectedSubPaths || []);
+        this.pendingSubPathAll = this.pendingSubPaths.size === 0;
+
+        // 按模式更新标题、副标题与底部/工具栏可见性
+        const isCategorize = mode === 'categorize';
+        const title = document.getElementById('subpath-modal-title') || modal.querySelector('h3');
+        const subtitle = document.getElementById('subpath-modal-subtitle');
+        const multiBtn = document.getElementById('lm-subpath-multi-switch');
+        const resetAllBtn = document.getElementById('lm-subpath-reset-all-btn');
+        const confirmBtn = document.getElementById('lm-subpath-confirm-btn');
+        const badgeEl = document.getElementById('lm-subpath-selected-badge');
+        if (title) title.innerText = isCategorize ? '移动到分类目录' : '选择筛选目录';
+        if (subtitle) {
+            subtitle.innerText = isCategorize
+                ? '点击目标目录即可将已选歌曲移动至该分类'
+                : '选择父级自动包含所有子层级，支持搜索、多选与目录管理';
+        }
+        if (multiBtn) {
+            multiBtn.classList.toggle('hidden', isCategorize);
+            multiBtn.classList.toggle('on', !!this.subPathMultiMode);
+        }
+        if (resetAllBtn) resetAllBtn.classList.toggle('hidden', isCategorize);
+        if (confirmBtn) confirmBtn.classList.toggle('hidden', isCategorize);
+        if (badgeEl) badgeEl.classList.toggle('hidden', isCategorize);
 
         modal.classList.remove('hidden');
         modal.classList.add('flex');
@@ -2765,12 +3157,19 @@ window.LocalMusicManager = {
             content.classList.add('scale-100', 'opacity-100');
         }, 10);
 
+        const searchInput = document.getElementById('subpath-search-input');
+        const searchClearBtn = document.getElementById('subpath-search-clear-btn');
+        if (searchInput) searchInput.value = '';
+        if (searchClearBtn) searchClearBtn.classList.add('hidden');
+        this.subPathSearchQuery = '';
+
         try {
             const res = await fetchLocalMusic(`/api/music/cache/subdirs?folder=music`, {
                 headers: window.getUserAuthHeaders ? window.getUserAuthHeaders() : {}
             });
             const { data } = await res.json();
-            this.renderSubPathList(data || []);
+            this.subPathRawDirs = Array.isArray(data) ? data : [];
+            this.renderSubPathList(this.subPathRawDirs);
         } catch (e) {
             console.error('Failed to fetch subdirs:', e);
             if (typeof showError === 'function') showError('获取子目录失败');
@@ -2787,67 +3186,427 @@ window.LocalMusicManager = {
         setTimeout(() => {
             modal.classList.add('hidden');
             modal.classList.remove('flex');
-        }, 300);
+        }, 250);
+    },
+
+    filterSubPathTree(query) {
+        this.subPathSearchQuery = String(query || '').trim().toLowerCase();
+        const searchClearBtn = document.getElementById('subpath-search-clear-btn');
+        if (searchClearBtn) searchClearBtn.classList.toggle('hidden', !this.subPathSearchQuery);
+        this.renderSubPathList(this.subPathRawDirs || []);
+    },
+
+    clearSubPathSearch() {
+        const searchInput = document.getElementById('subpath-search-input');
+        if (searchInput) {
+            searchInput.value = '';
+            searchInput.focus();
+        }
+        this.filterSubPathTree('');
+    },
+
+    toggleSubPathMultiMode(on) {
+        this.subPathMultiMode = on === undefined ? !this.subPathMultiMode : !!on;
+        const multiBtn = document.getElementById('lm-subpath-multi-switch');
+        if (multiBtn) multiBtn.classList.toggle('on', this.subPathMultiMode);
+        this.updateSubPathModalConfirmState();
+    },
+
+    expandAllSubPaths(open) {
+        if (!open) {
+            this.subPathExpandedDirs.clear();
+        } else {
+            const { allExpandablePaths } = this.buildSubPathTree(this.subPathRawDirs || []);
+            allExpandablePaths.forEach(p => this.subPathExpandedDirs.add(p));
+        }
+        this.renderSubPathList(this.subPathRawDirs || []);
+    },
+
+    resetSubPathPendingToAll() {
+        this.pendingSubPathAll = true;
+        this.pendingSubPaths.clear();
+        this.renderSubPathList(this.subPathRawDirs || []);
+    },
+
+    _pickSubPath(all, paths, path, multi) {
+        const next = new Set(paths);
+        if (path === '') return { all: true, paths: new Set() };
+        if (multi) {
+            if (next.has(path)) {
+                next.delete(path);
+            } else {
+                if (path !== '__ROOT__') {
+                    for (const p of next) {
+                        if (p && p !== '__ROOT__' && path.startsWith(p + '/')) {
+                            return { all, paths: next };
+                        }
+                    }
+                    for (const p of Array.from(next)) {
+                        if (p && p !== '__ROOT__' && p.startsWith(path + '/')) {
+                            next.delete(p);
+                        }
+                    }
+                }
+                next.add(path);
+            }
+            return { all: next.size === 0, paths: next };
+        }
+        if (!all && next.size === 1 && next.has(path)) return { all: true, paths: new Set() };
+        return { all: false, paths: new Set([path]) };
+    },
+
+    bindSubPathListDelegation(list) {
+        if (!list || list.dataset.subpathDelegated === '1') return;
+        list.dataset.subpathDelegated = '1';
+        list.addEventListener('click', (e) => {
+            const caret = e.target.closest('[data-subpath-caret]');
+            if (caret && list.contains(caret)) {
+                e.stopPropagation();
+                const p = caret.getAttribute('data-subpath-caret') || '';
+                if (this.subPathExpandedDirs.has(p)) this.subPathExpandedDirs.delete(p);
+                else this.subPathExpandedDirs.add(p);
+                this.renderSubPathList(this.subPathRawDirs || []);
+                return;
+            }
+            const actionBtn = e.target.closest('[data-subpath-action]');
+            if (actionBtn && list.contains(actionBtn)) {
+                e.stopPropagation();
+                const action = actionBtn.getAttribute('data-subpath-action');
+                const dir = actionBtn.getAttribute('data-subpath-dir') ?? '';
+                if (action === 'rename') {
+                    this.renameSubFolder(dir);
+                    return;
+                }
+                if (action === 'delete') {
+                    this.deleteSubFolder(dir);
+                    return;
+                }
+            }
+            const node = e.target.closest('[data-subpath-node]');
+            if (!node || !list.contains(node)) return;
+            const dir = node.getAttribute('data-subpath-node') ?? '';
+            if (this.subPathModalMode === 'categorize') {
+                this.selectSubPath(dir);
+                return;
+            }
+            const multi = e.ctrlKey || e.metaKey || this.subPathMultiMode;
+            const picked = this._pickSubPath(this.pendingSubPathAll, this.pendingSubPaths, dir, multi);
+            this.pendingSubPathAll = picked.all;
+            this.pendingSubPaths = picked.paths;
+            this.renderSubPathList(this.subPathRawDirs || []);
+        });
+    },
+
+    buildSubPathTree(dirs) {
+        // 使用 originalData 统计 music/ 下各目录（含所有子目录）的准确曲目数
+        const musicItems = (this.originalData || []).filter(item => item.folder === 'music');
+        const totalMusicCount = musicItems.length;
+        let rootOnlyCount = 0;
+        const dirTrackCounts = new Map();
+
+        musicItems.forEach(item => {
+            const sp = (item.subPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+            if (!sp) {
+                rootOnlyCount++;
+                return;
+            }
+            const parts = sp.split('/').filter(Boolean);
+            let acc = '';
+            parts.forEach(part => {
+                acc = acc ? `${acc}/${part}` : part;
+                dirTrackCounts.set(acc, (dirTrackCounts.get(acc) || 0) + 1);
+            });
+        });
+
+        // 合并后端返回的 dirs 与歌曲实际存在的 subPath，并自动补齐中间父节点
+        const rootMap = new Map();
+        const ensurePath = (rawDir) => {
+            const clean = String(rawDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+            if (!clean) return;
+            const parts = clean.split('/').filter(Boolean);
+            let currentMap = rootMap;
+            let acc = '';
+            parts.forEach(seg => {
+                acc = acc ? `${acc}/${seg}` : seg;
+                if (!currentMap.has(seg)) {
+                    currentMap.set(seg, {
+                        name: seg,
+                        fullPath: acc,
+                        count: dirTrackCounts.get(acc) || 0,
+                        children: new Map(),
+                    });
+                }
+                currentMap = currentMap.get(seg).children;
+            });
+        };
+
+        (dirs || []).forEach(ensurePath);
+        dirTrackCounts.forEach((_cnt, pathKey) => ensurePath(pathKey));
+
+        const allExpandablePaths = [];
+        const toSortedTree = (nodeMap) => {
+            const arr = Array.from(nodeMap.values()).map(node => {
+                const children = toSortedTree(node.children);
+                if (children.length > 0) allExpandablePaths.push(node.fullPath);
+                return {
+                    name: node.name,
+                    fullPath: node.fullPath,
+                    count: node.count,
+                    children,
+                };
+            });
+            arr.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+            return arr;
+        };
+
+        const treeNodes = toSortedTree(rootMap);
+        return { treeNodes, allExpandablePaths, totalMusicCount, rootOnlyCount };
     },
 
     renderSubPathList(dirs) {
         const list = document.getElementById('subpath-select-list');
         if (!list) return;
+        this.bindSubPathListDelegation(list);
 
-        let html = '';
+        const prevScroll = list.scrollTop;
+        const { treeNodes, totalMusicCount, rootOnlyCount } = this.buildSubPathTree(dirs);
+        const query = this.subPathSearchQuery || '';
+        const isCategorize = this.subPathModalMode === 'categorize';
+        const isAll = this.pendingSubPathAll || !this.pendingSubPaths || this.pendingSubPaths.size === 0;
 
-        if (this.subPathModalMode === 'filter') {
-            // [All Directories] Option
-            html += `
-                <button onclick="window.LocalMusicManager.selectSubPath('')" class="p-4 rounded-xl border-2 transition-all flex flex-col items-center gap-2 group ${this.selectedSubPath === '' ? 'subpath-btn-active' : 'subpath-btn-inactive'}">
-                    <i class="fas fa-layer-group text-xl"></i>
-                    <span class="text-xs font-bold truncate w-full text-center">全部目录</span>
-                </button>
-            `;
-            // [Root Only] Option
-            html += `
-                <button onclick="window.LocalMusicManager.selectSubPath('__ROOT__')" class="p-4 rounded-xl border-2 transition-all flex flex-col items-center gap-2 group ${this.selectedSubPath === '__ROOT__' ? 'subpath-btn-active' : 'subpath-btn-inactive'}">
-                    <i class="fas fa-home text-xl"></i>
-                    <span class="text-xs font-bold truncate w-full text-center">根目录</span>
-                </button>
-            `;
-        } else {
-            // [Categorize to Root] Option
-            html += `
-                <button onclick="window.LocalMusicManager.selectSubPath('')" class="p-4 rounded-xl border-2 transition-all flex flex-col items-center gap-2 group ${this.selectedSubPath === '' ? 'subpath-btn-active' : 'subpath-btn-inactive'}">
-                    <i class="fas fa-home text-xl"></i>
-                    <span class="text-xs font-bold truncate w-full text-center">移动到根目录 (/)</span>
-                </button>
-            `;
+        // 选中节点的祖先自动展开
+        if (!isCategorize && !isAll) {
+            for (const sel of this.pendingSubPaths) {
+                if (!sel || sel === '__ROOT__') continue;
+                const parts = sel.split('/');
+                for (let i = 1; i < parts.length; i++) {
+                    this.subPathExpandedDirs.add(parts.slice(0, i).join('/'));
+                }
+            }
         }
 
-        dirs.forEach(dir => {
-            const isActive = this.selectedSubPath === dir;
-            const safeDir = dir.replace(/'/g, "\\'");
-            html += `
-                <div class="relative group">
-                    <button onclick="window.LocalMusicManager.selectSubPath('${safeDir}')" class="w-full p-4 rounded-xl border-2 transition-all flex flex-col items-center gap-2 group ${isActive ? 'subpath-btn-active' : 'subpath-btn-inactive'}">
-                        <i class="fas fa-folder text-xl"></i>
-                        <span class="text-xs font-bold truncate w-full text-center" title="${dir}">${dir}</span>
-                    </button>
-                    <!-- Action buttons on top right -->
-                    <div class="absolute top-2 right-2 flex items-center gap-1 opacity-80 md:opacity-0 group-hover:opacity-100 transition-opacity z-10">
-                        <button onclick="event.stopPropagation(); window.LocalMusicManager.renameSubFolder('${safeDir}')"
-                            class="w-6 h-6 rounded-md bg-white/80 dark:bg-gray-800/80 hover:bg-emerald-500 hover:text-white t-text-muted transition-colors flex items-center justify-center text-xs shadow-sm"
-                            title="重命名分类">
-                            <i class="fas fa-pencil-alt text-[10px]"></i>
-                        </button>
-                        <button onclick="event.stopPropagation(); window.LocalMusicManager.deleteSubFolder('${safeDir}')"
-                            class="w-6 h-6 rounded-md bg-white/80 dark:bg-gray-800/80 hover:bg-red-500 hover:text-white t-text-muted transition-colors flex items-center justify-center text-xs shadow-sm"
-                            title="删除分类">
-                            <i class="fas fa-trash-alt text-[10px]"></i>
-                        </button>
-                    </div>
-                </div>
-            `;
-        });
+        // 搜索时按分支裁剪树并自动展开匹配祖先
+        const filterTree = (nodes) => {
+            if (!query) return nodes;
+            const res = [];
+            for (const n of nodes) {
+                const selfMatch = n.name.toLowerCase().includes(query) || n.fullPath.toLowerCase().includes(query);
+                const matchedChildren = filterTree(n.children);
+                if (selfMatch || matchedChildren.length > 0) {
+                    res.push({
+                        ...n,
+                        children: selfMatch ? n.children : matchedChildren,
+                        _forceOpen: matchedChildren.length > 0,
+                    });
+                }
+            }
+            return res;
+        };
+        const visibleTree = filterTree(treeNodes);
+
+        const isIncluded = (path) => {
+            if (isCategorize || isAll) return false;
+            for (const p of this.pendingSubPaths) {
+                if (p && p !== '__ROOT__' && path.startsWith(p + '/')) return true;
+            }
+            return false;
+        };
+
+        const renderNode = (n) => {
+            const hasChild = n.children && n.children.length > 0;
+            const open = !!n._forceOpen || this.subPathExpandedDirs.has(n.fullPath);
+            const selected = !isCategorize && !isAll && this.pendingSubPaths.has(n.fullPath);
+            const included = isIncluded(n.fullPath);
+            const cls = `cd-node${selected ? ' selected' : ''}${included ? ' included' : ''}`;
+            const sp = this.escapeAttr(n.fullPath);
+            let html = `<div class="${cls}" data-subpath-node="${sp}" title="${sp}">
+                <span class="cd-node-caret ${hasChild ? 'has-child' : ''} ${hasChild && open ? 'open' : ''}" ${hasChild ? `data-subpath-caret="${sp}" title="${open ? '折叠' : '展开'}"` : ''}>${hasChild ? `<i class="far ${open ? 'fa-square-minus' : 'fa-square-plus'}"></i>` : ''}</span>
+                <i class="fas ${open && hasChild ? 'fa-folder-open' : 'fa-folder'} cd-node-icon"></i>
+                <span class="cd-node-name">${this.escapeHtml(n.name)}</span>
+                ${included ? '<span class="cd-node-inc">已包含</span>' : ''}
+                <span class="lm-node-actions">
+                    <button type="button" class="lm-node-act-btn" data-subpath-action="rename" data-subpath-dir="${sp}" title="重命名目录"><i class="fas fa-pencil-alt"></i></button>
+                    <button type="button" class="lm-node-act-btn danger" data-subpath-action="delete" data-subpath-dir="${sp}" title="删除目录"><i class="fas fa-trash-alt"></i></button>
+                </span>
+                <span class="cd-node-count" title="含子目录共 ${n.count} 首">${n.count}</span>
+            </div>`;
+            if (hasChild && open) {
+                html += `<div class="cd-node-children">${n.children.map(renderNode).join('')}</div>`;
+            }
+            return html;
+        };
+
+        let html = '';
+        if (!query) {
+            if (isCategorize) {
+                html += `<div class="cd-node" data-subpath-node="" title="移动到下载根目录 (/)" style="margin-bottom:4px">
+                    <span class="cd-node-caret"></span>
+                    <i class="fas fa-home cd-node-icon" style="color:var(--c-500)"></i>
+                    <span class="cd-node-name">移动到根目录 (/)</span>
+                    <span class="cd-node-count">${rootOnlyCount}</span>
+                </div>`;
+            } else {
+                html += `<div class="cd-node${isAll ? ' selected' : ''}" data-subpath-node="" style="margin-bottom:4px">
+                    <span class="cd-node-caret"></span>
+                    <i class="fas fa-layer-group cd-node-icon" style="color:var(--c-500)"></i>
+                    <span class="cd-node-name">全部歌曲</span>
+                    <span class="cd-node-count">${totalMusicCount}</span>
+                </div>`;
+                html += `<div class="cd-node${!isAll && this.pendingSubPaths.has('__ROOT__') ? ' selected' : ''}" data-subpath-node="__ROOT__" title="仅显示下载根目录直属歌曲">
+                    <span class="cd-node-caret"></span>
+                    <i class="fas fa-folder cd-node-icon"></i>
+                    <span class="cd-node-name">根目录</span>
+                    <span class="cd-node-count">${rootOnlyCount}</span>
+                </div>`;
+            }
+        }
+
+        if (!visibleTree.length) {
+            html += `<div style="padding:1.25rem .5rem;text-align:center;font-size:11px;color:var(--text-muted)">
+                <i class="fas fa-folder-open" style="font-size:20px;opacity:.4;display:block;margin-bottom:6px"></i>
+                ${query ? `未找到包含「${this.escapeHtml(query)}」的目录` : '暂无子目录，可在下方新建或配置下载目录模板'}
+            </div>`;
+        } else {
+            html += visibleTree.map(renderNode).join('');
+        }
 
         list.innerHTML = html;
+        list.scrollTop = prevScroll;
+        this.updateSubPathModalConfirmState();
+    },
+
+    updateSubPathModalConfirmState() {
+        const isCategorize = this.subPathModalMode === 'categorize';
+        const confirmBtn = document.getElementById('lm-subpath-confirm-btn');
+        const badgeEl = document.getElementById('lm-subpath-selected-badge');
+        const hintTextEl = document.getElementById('lm-subpath-tree-hint-text');
+
+        if (isCategorize) {
+            if (hintTextEl) hintTextEl.textContent = '点击任意目录即可将选中的歌曲移动至该分类。';
+            return;
+        }
+
+        const count = this.pendingSubPaths ? this.pendingSubPaths.size : 0;
+        const isAll = this.pendingSubPathAll || count === 0;
+        if (confirmBtn) confirmBtn.disabled = false;
+
+        if (badgeEl) {
+            if (isAll) {
+                badgeEl.textContent = '全部';
+                badgeEl.className = 'cd-side-badge';
+            } else if (count === 1) {
+                const only = Array.from(this.pendingSubPaths)[0];
+                badgeEl.textContent = only === '__ROOT__' ? '根目录' : this.formatSubPathDisplay(only);
+                badgeEl.className = 'cd-side-badge on';
+            } else {
+                badgeEl.textContent = `已选 ${count} 个目录`;
+                badgeEl.className = 'cd-side-badge on';
+            }
+        }
+
+        if (hintTextEl) {
+            if (isAll) {
+                hintTextEl.textContent = '当前为全部歌曲。点击目录筛选；开启“多选”或按住 Ctrl 可多选。';
+            } else {
+                hintTextEl.textContent = `已选 ${count} 个目录（父级自动包含子目录），点击“确定”生效筛选。`;
+            }
+        }
+    },
+
+    confirmSubPathSelection() {
+        if (this.pendingSubPathAll || !this.pendingSubPaths || this.pendingSubPaths.size === 0) {
+            this.selectedSubPaths = new Set();
+            this.selectedSubPath = '';
+        } else {
+            this.selectedSubPaths = new Set(this.pendingSubPaths);
+            this.selectedSubPath = this.selectedSubPaths.size === 1 ? Array.from(this.selectedSubPaths)[0] : '';
+        }
+        this.updateSubPathButtonUI();
+        this.closeSubPathModal();
+        this.applyFilters();
+        if (typeof window.updateSyncDownloadBtnVisibility === 'function') {
+            window.updateSyncDownloadBtnVisibility();
+        }
+    },
+
+    getPlatformBadgeMeta(source) {
+        const key = String(source || '').trim().toLowerCase();
+        const map = {
+            tx: { label: 'QQ', cls: 'lm-platform-tx' },
+            wy: { label: '网易', cls: 'lm-platform-wy' },
+            kg: { label: '酷狗', cls: 'lm-platform-kg' },
+            kw: { label: '酷我', cls: 'lm-platform-kw' },
+            mg: { label: '咪咕', cls: 'lm-platform-mg' },
+            local: { label: '本地', cls: 'lm-platform-local' },
+            unknown: { label: '本地', cls: 'lm-platform-local' },
+            '': { label: '本地', cls: 'lm-platform-local' }
+        };
+        return map[key] || { label: key.toUpperCase(), cls: 'lm-platform-local' };
+    },
+
+    formatSubPathDisplay(subPath) {
+        const normalized = String(subPath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!normalized) return '';
+        const parts = normalized.split('/').filter(Boolean);
+        if (parts.length <= 2) return parts.join('/');
+        return `…/${parts.slice(-2).join('/')}`;
+    },
+
+    formatCompactTime(ts) {
+        if (!ts) return '';
+        const d = new Date(ts);
+        if (Number.isNaN(d.getTime())) return '';
+        const yy = String(d.getFullYear()).slice(-2);
+        const mm = String(d.getMonth() + 1).padStart(2, '0');
+        const dd = String(d.getDate()).padStart(2, '0');
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mi = String(d.getMinutes()).padStart(2, '0');
+        return `${yy}/${mm}/${dd} ${hh}:${mi}`;
+    },
+
+    updateSubPathButtonUI(path) {
+        const text = document.getElementById('lm-subpath-text');
+        const btn = document.getElementById('lm-subpath-btn');
+        const clearBtn = document.getElementById('lm-subpath-clear-btn');
+        const paths = path !== undefined
+            ? (path ? [path] : [])
+            : Array.from(this.selectedSubPaths || []);
+
+        let displayText = '全部';
+        let tooltip = '点击筛选子目录';
+        if (paths.length === 1) {
+            const only = paths[0];
+            if (only === '__ROOT__') {
+                displayText = '根目录';
+                tooltip = '当前筛选：仅根目录';
+            } else {
+                displayText = this.formatSubPathDisplay(only);
+                tooltip = `当前目录筛选：${only}`;
+            }
+        } else if (paths.length > 1) {
+            displayText = `已选 ${paths.length} 个目录`;
+            tooltip = `当前已选 ${paths.length} 个目录：\n${paths.map(p => (p === '__ROOT__' ? '根目录' : p)).join('\n')}`;
+        }
+
+        if (text) text.innerText = displayText;
+        if (btn) btn.title = tooltip;
+        if (clearBtn) {
+            clearBtn.classList.toggle('hidden', paths.length === 0);
+        }
+    },
+
+    clearSubPathFilter() {
+        this.subPathModalMode = 'filter';
+        this.selectSubPath('');
+    },
+
+    toggleSubPathFilterFromRow(subPath) {
+        const normalized = String(subPath || '').trim();
+        if (!normalized) return;
+        this.subPathModalMode = 'filter';
+        this.ensureDownloadFolderFilter(`已自动切换位置为「下载」目录并筛选：${this.formatSubPathDisplay(normalized)}`, false);
+        const isOnlySelected = this.selectedSubPaths.size === 1 && this.selectedSubPaths.has(normalized);
+        this.selectSubPath(isOnlySelected ? '' : normalized);
     },
 
     selectSubPath(path) {
@@ -2856,12 +3615,14 @@ window.LocalMusicManager = {
             this.batchCategorize(target);
             return;
         }
-        this.selectedSubPath = path;
-        const text = document.getElementById('lm-subpath-text');
-        let displayText = path;
-        if (path === '') displayText = '全部';
-        else if (path === '__ROOT__') displayText = '根目录';
-        if (text) text.innerText = displayText;
+        if (!path) {
+            this.selectedSubPaths = new Set();
+            this.selectedSubPath = '';
+        } else {
+            this.selectedSubPaths = new Set([path]);
+            this.selectedSubPath = path;
+        }
+        this.updateSubPathButtonUI();
         this.closeSubPathModal();
         this.applyFilters();
         // 分类文件夹切换后刷新同步下载按钮可见状态
@@ -3518,12 +4279,17 @@ window.LocalMusicManager = {
             });
             const data = await res.json();
             if (data.success) {
-                if (typeof showMsg === 'function') showMsg(`分类已重命名为【${newName.trim()}】`, 'success');
-                if (this.selectedSubPath === oldSubPath) {
-                    this.selectedSubPath = newName.trim();
-                    const text = document.getElementById('lm-subpath-text');
-                    if (text) text.innerText = newName.trim();
+                const trimmedNew = newName.trim();
+                if (typeof showMsg === 'function') showMsg(`分类已重命名为【${trimmedNew}】`, 'success');
+                const remapped = new Set();
+                for (const p of this.selectedSubPaths) {
+                    if (p === oldSubPath) remapped.add(trimmedNew);
+                    else if (p && p.startsWith(oldSubPath + '/')) remapped.add(trimmedNew + p.slice(oldSubPath.length));
+                    else remapped.add(p);
                 }
+                this.selectedSubPaths = remapped;
+                this.selectedSubPath = this.selectedSubPaths.size === 1 ? Array.from(this.selectedSubPaths)[0] : '';
+                this.updateSubPathButtonUI();
                 // Refresh subpath modal and list data
                 this.openSubPathModal(this.subPathModalMode || 'filter');
                 await this.fetchData(true);
@@ -3625,10 +4391,15 @@ window.LocalMusicManager = {
                 if (typeof showMsg === 'function') showMsg(actionText, 'success');
                 this.closeSubPathDeleteModal();
 
-                if (this.selectedSubPath === subPath) {
-                    this.selectedSubPath = '';
-                    const text = document.getElementById('lm-subpath-text');
-                    if (text) text.innerText = '全部';
+                const remaining = new Set();
+                for (const p of this.selectedSubPaths) {
+                    if (p === subPath || (p && p.startsWith(subPath + '/'))) continue;
+                    remaining.add(p);
+                }
+                if (remaining.size !== this.selectedSubPaths.size) {
+                    this.selectedSubPaths = remaining;
+                    this.selectedSubPath = this.selectedSubPaths.size === 1 ? Array.from(this.selectedSubPaths)[0] : '';
+                    this.updateSubPathButtonUI();
                 }
                 // Refresh subpath modal and list data
                 this.openSubPathModal(this.subPathModalMode || 'filter');

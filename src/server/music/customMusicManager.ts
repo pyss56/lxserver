@@ -13,6 +13,7 @@ import * as fileCache from './fileCache'
 import { remasterStaging } from '../task/remasterStaging'
 import { serveFile } from '../http/serveFile'
 import { resolveContainedPath } from '../auth/security'
+import { emitFileMutation, onFileMutation, type FileMutationEvent, type FileMutationItem } from './fileMutationBus'
 
 export interface CustomCacheItem {
     id: string
@@ -44,6 +45,7 @@ export interface CustomCacheItem {
 // 获取用户配置的自定义音乐目录
 export const getCustomMusicDir = (username: string): string | null => {
     if (!username || username === '_open' || username === 'default') return null
+    if (!Array.isArray(global.lx?.config?.users)) return null
     try {
         const userCfg = getUserConfig(username)
         if (userCfg?.enableCustomMusicDir && userCfg?.customMusicDir) {
@@ -236,14 +238,24 @@ const scanAllFilesRecursively = async (baseDir: string) => {
     return { files: results, indexFiles }
 }
 
-// 安全解析并检验文件路径，防止路径遍历攻击
+// 安全解析并检验文件路径，防止路径遍历及符号链接逃逸攻击
 const resolveSafePath = (baseDir: string, relativePath: string): string | null => {
-    const resolved = path.resolve(baseDir, relativePath)
-    const normalizedBase = path.resolve(baseDir)
-    if (resolved === normalizedBase || !resolved.startsWith(normalizedBase + path.sep)) {
+    if (!relativePath || typeof relativePath !== 'string') return null
+    try {
+        if (typeof resolveContainedPath === 'function') {
+            const resolved = resolveContainedPath(baseDir, relativePath)
+            const normalizedBase = path.resolve(baseDir)
+            if (resolved === normalizedBase) return null
+            return resolved
+        }
+        const normalizedBase = path.resolve(baseDir)
+        const resolved = path.resolve(normalizedBase, relativePath)
+        const rel = path.relative(normalizedBase, resolved)
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
+        return resolved
+    } catch {
         return null
     }
-    return resolved
 }
 
 // 递归扫描 rootDir 及所有子目录中的索引文件（music_index.json / cache_index.json / custom_index.json）
@@ -307,6 +319,11 @@ const scanCustomIndex = async (username: string) => {
     const originalEntries = Array.from(index.entries())
 
     const foundRelPaths = new Set<string>()
+    const basenameCount = new Map<string, number>()
+    for (const fileObj of scannedFiles) {
+        const base = path.basename(fileObj.relativePath)
+        basenameCount.set(base, (basenameCount.get(base) || 0) + 1)
+    }
     let updated = false
     let scannedCount = 0
 
@@ -334,8 +351,9 @@ const scanCustomIndex = async (username: string) => {
 
         const lrcFilePath = filePath.substring(0, filePath.length - ext.length) + '.lrc'
         const hasLyricOnDisk = fs.existsSync(lrcFilePath)
+        const expectedLyricFilename = hasLyricOnDisk ? path.relative(customDir, lrcFilePath).replace(/\\/g, '/') : undefined
 
-        if (existing && existing.size === stats.size && existing.mtime === stats.mtimeMs && existing.hasLyric === hasLyricOnDisk) {
+        if (existing && existing.size === stats.size && existing.mtime === stats.mtimeMs && existing.hasLyric === hasLyricOnDisk && existing.lyricFilename === expectedLyricFilename) {
             continue
         }
 
@@ -403,7 +421,10 @@ const scanCustomIndex = async (username: string) => {
         // 若当前条目尚未关联（source 为 custom 或缺少 songmid），尝试从目录内的索引文件中借用关联信息
         // relPath 形如 "歌手 - 歌名.mp3" 或 "subdir/歌手 - 歌名.mp3"，与 cache/music 索引中 filename 字段匹配
         const needLink = !existing || existing.source === 'custom' || !existing.songmid || existing.songmid === existing.id
-        const borrowed = needLink ? (linkedInfoMap.get(relPath) ?? linkedInfoMap.get(path.basename(relPath))) : undefined
+        const baseName = path.basename(relPath)
+        const borrowed = needLink
+            ? (linkedInfoMap.get(relPath) || (basenameCount.get(baseName) === 1 ? linkedInfoMap.get(baseName) : undefined))
+            : undefined
 
         const newItem: CustomCacheItem = {
             id: borrowed?.id || id,
@@ -426,7 +447,7 @@ const scanCustomIndex = async (username: string) => {
             coverType: hasEmbedCover ? 'embedded' : (borrowed?.coverType || existing?.coverType || 'none'),
             hasLyric: hasLyricOnDisk,
             hasEmbedLyric,
-            lyricFilename: hasLyricOnDisk ? path.basename(lrcFilePath) : undefined,
+            lyricFilename: expectedLyricFilename,
             bitrate,
             sampleRate,
             bitDepth
@@ -500,14 +521,26 @@ export const getCustomCover = async (filename: string, username: string) => {
             for (const pic of pics) {
                 if (pic && pic.data) {
                     const data = Buffer.from(pic.data)
-                    const mime = detectImageMime(data) || pic.mimeType || 'image/jpeg'
-                    return { data, mime }
+                    const detected = detectImageMime(data)
+                    if (!detected) continue
+                    return { data, mime: detected }
                 }
             }
         }
     } catch (e) {
     } finally {
         try { if (tagger) tagger.dispose() } catch (e) { }
+    }
+    const item = customIndexManager.load(username).get(filename)
+    if (item?.img && /^https?:\/\//i.test(item.img)) {
+        try {
+            const resp = await fetch(item.img, { signal: AbortSignal.timeout(8000) })
+            if (resp.ok) {
+                const data = Buffer.from(await resp.arrayBuffer())
+                const detected = detectImageMime(data)
+                if (detected) return { data, mime: detected }
+            }
+        } catch { /* ignore remote cover fetch failure */ }
     }
     return null
 }
@@ -604,68 +637,218 @@ export const removeCustomFile = (filename: string, username: string, persist = t
     }
 }
 
-// 手动关联自定义目录歌曲（更新 ID3 标签及 custom_index.json）
-export const linkCustomSong = (filename: string, songInfo: any, username: string) => withRatingIdentityLock(username, () => linkCustomSongUnlocked(filename, songInfo, username))
-const linkCustomSongUnlocked = async (filename: string, songInfo: any, username: string) => {
+// 手动关联自定义目录歌曲（支持重命名、更新 ID3 标签、封面、歌词及 custom_index.json）
+export const linkCustomSong = (filename: string, songInfo: any, username: string, writeOptions?: fileCache.LinkWriteOptions) => withRatingIdentityLock(username, () => linkCustomSongUnlocked(filename, songInfo, username, writeOptions))
+const linkCustomSongUnlocked = async (filename: string, songInfo: any, username: string, writeOptions?: fileCache.LinkWriteOptions) => {
     const customDir = getCustomMusicDir(username)
     if (!customDir) throw new Error('用户未启用或未配置自定义目录')
 
     const filePath = resolveSafePath(customDir, filename)
     if (!filePath || !fs.existsSync(filePath)) throw new Error('音频文件未找到: ' + filename)
 
-    // 1. 尝试使用 MusicTagger 写入 ID3 标签
-    try {
-        const tagger = new MusicTagger()
-        tagger.loadPath(filePath)
-        if (songInfo.name) tagger.title = songInfo.name
-        if (songInfo.singer) tagger.artist = songInfo.singer
-        if (songInfo.albumName) tagger.album = songInfo.albumName
-        tagger.save()
-        tagger.dispose()
-    } catch (e: any) {
-        console.warn(`[自定义音乐] 写入音频标签失败: ${e.message}，继续更新索引`)
+    const index = customIndexManager.load(username)
+    const existing = index.get(filename)
+    const ext = path.extname(filePath)
+    const relDir = path.dirname(filename).replace(/\\/g, '/')
+    const derivedSubPath = existing?.subPath || (relDir === '.' ? '' : relDir)
+    const quality = existing?.quality || '128k'
+
+    // 0. 按 writeOptions.renameFile 计算目标文件名并执行重命名
+    const shouldRename = writeOptions?.renameFile !== false
+    let finalFilename = filename
+    let finalFilePath = filePath
+    let finalLyricFilename = existing?.lyricFilename
+    const mutationItems: FileMutationItem[] = []
+
+    if (shouldRename) {
+        const songForNaming = {
+            ...songInfo,
+            id: songInfo.id || existing?.id,
+            songmid: songInfo.songmid || songInfo.id || existing?.songmid,
+            source: songInfo.source || existing?.source || 'custom',
+            albumName: songInfo.albumName || songInfo.album || existing?.album || '',
+            quality,
+        }
+        const itemInspection = existing ? {
+            bitrate: existing.bitrate,
+            sampleRate: existing.sampleRate,
+            bitDepth: existing.bitDepth,
+            extension: existing.ext || ext.replace('.', ''),
+        } : undefined
+        const newBaseName = fileCache.getFileName(songForNaming, quality, true, username, undefined, {
+            subPath: derivedSubPath,
+            inspection: itemInspection,
+        })
+        const candidateRel = derivedSubPath
+            ? path.posix.join(derivedSubPath.replace(/\\/g, '/'), `${newBaseName}${ext}`)
+            : `${newBaseName}${ext}`
+        if (candidateRel !== filename) {
+            const candidatePath = resolveSafePath(customDir, candidateRel)
+            if (!candidatePath) throw new Error('目标路径不合法: ' + candidateRel)
+            const isCaseOnlyRename = path.resolve(candidatePath).toLowerCase() === path.resolve(filePath).toLowerCase()
+            if (!isCaseOnlyRename && fs.existsSync(candidatePath)) {
+                throw new Error('Target filename already exists on disk')
+            }
+            fs.mkdirSync(path.dirname(candidatePath), { recursive: true })
+            safeRenameFile(filePath, candidatePath)
+            mutationItems.push({
+                oldFilename: filename,
+                newFilename: candidateRel,
+                oldLocalPath: filePath,
+                newLocalPath: candidatePath,
+                oldSubPath: derivedSubPath,
+                newSubPath: derivedSubPath,
+            })
+
+            // 同步重命名伴随 .lrc 歌词文件
+            const oldLrcRel = existing?.lyricFilename || (filename.replace(/\.[^/.]+$/, '') + '.lrc')
+            const oldLrcPath = resolveSafePath(customDir, oldLrcRel)
+            const newLrcRel = derivedSubPath
+                ? path.posix.join(derivedSubPath.replace(/\\/g, '/'), `${newBaseName}.lrc`)
+                : `${newBaseName}.lrc`
+            const newLrcPath = resolveSafePath(customDir, newLrcRel)
+            if (oldLrcPath && newLrcPath && oldLrcRel !== newLrcRel && fs.existsSync(oldLrcPath) && !fs.existsSync(newLrcPath)) {
+                fs.mkdirSync(path.dirname(newLrcPath), { recursive: true })
+                safeRenameFile(oldLrcPath, newLrcPath)
+                finalLyricFilename = newLrcRel
+                mutationItems.push({
+                    oldFilename: oldLrcRel,
+                    newFilename: newLrcRel,
+                    oldLocalPath: oldLrcPath,
+                    newLocalPath: newLrcPath,
+                    oldSubPath: derivedSubPath,
+                    newSubPath: derivedSubPath,
+                    isLyric: true,
+                })
+            } else if (existing?.lyricFilename && oldLrcRel === newLrcRel) {
+                finalLyricFilename = existing.lyricFilename
+            }
+
+            finalFilename = candidateRel
+            finalFilePath = candidatePath
+        }
+    }
+
+    // 1. 按选项使用 MusicTagger 写入 ID3 标签
+    if (writeOptions?.writeTags !== false) {
+        let tagger: any
+        try {
+            tagger = new MusicTagger()
+            tagger.loadPath(finalFilePath)
+            if (songInfo.name) tagger.title = songInfo.name
+            if (songInfo.singer) tagger.artist = songInfo.singer
+            if (songInfo.albumName || songInfo.album) tagger.album = songInfo.albumName || songInfo.album
+            tagger.save()
+        } catch (e: any) {
+            console.warn(`[自定义音乐] 写入音频标签失败: ${e.message}，继续更新索引`)
+        } finally {
+            try { if (tagger) tagger.dispose() } catch { }
+        }
     }
 
     // 2. 更新 custom_index.json 中的元数据
-    const index = customIndexManager.load(username)
-    const existing = index.get(filename)
-    const stats = fs.statSync(filePath)
+    const stats = fs.statSync(finalFilePath)
+    const linkedSource = songInfo.source || 'custom'
+    const normalizedLinkedId = linkedSource !== 'custom' && linkedSource !== 'local'
+        ? fileCache.normalizeSongId({ id: songInfo.id, songmid: songInfo.songmid, source: linkedSource })
+        : ''
+    const allowCover = writeOptions?.writeCover !== false
+    const resolvedCoverType: CustomCacheItem['coverType'] =
+        existing?.coverType && existing.coverType !== 'none'
+            ? existing.coverType
+            : (allowCover && songInfo.img ? 'remote' : 'none')
+
+    const diskLrcRel = finalFilename.replace(/\.[^/.]+$/, '') + '.lrc'
+    const diskLrcPath = finalFilePath.replace(/\.[^/.]+$/, '') + '.lrc'
+    const hasExistingLrc = fs.existsSync(diskLrcPath)
 
     const updatedItem: CustomCacheItem = {
         ...(existing || {}),
-        filename,
-        subPath: existing?.subPath || '',
+        filename: finalFilename,
+        subPath: derivedSubPath,
         folder: 'custom',
-        source: songInfo.source || 'custom',
-        id: songInfo.id || existing?.id || `custom_${crypto.createHash('md5').update(filename).digest('hex')}`,
+        source: linkedSource,
+        id: normalizedLinkedId || songInfo.id || existing?.id || `custom_${crypto.createHash('md5').update(finalFilename).digest('hex')}`,
         songmid: songInfo.songmid || songInfo.id || existing?.songmid,
-        name: songInfo.name || existing?.name || path.basename(filename),
+        name: songInfo.name || existing?.name || path.basename(finalFilename),
         singer: songInfo.singer || existing?.singer || '未知歌手',
         album: songInfo.albumName || songInfo.album || existing?.album || '',
         albumId: songInfo.albumId || existing?.albumId || '',
-        img: songInfo.img || existing?.img || '',
+        img: allowCover ? (songInfo.img || existing?.img || '') : (existing?.img || ''),
         interval: songInfo.interval || existing?.interval || '',
-        quality: existing?.quality || '128k',
+        quality,
         size: stats.size,
         mtime: stats.mtimeMs,
-        ext: path.extname(filePath).replace('.', ''),
-        hasCover: existing?.hasCover || !!songInfo.img,
-        hasLyric: existing?.hasLyric || false,
+        ext: ext.replace('.', ''),
+        hasCover: existing?.hasCover || (allowCover && !!songInfo.img),
+        coverType: resolvedCoverType,
+        hasLyric: hasExistingLrc || existing?.hasLyric || false,
+        lyricFilename: finalLyricFilename || (hasExistingLrc ? diskLrcRel : existing?.lyricFilename),
         hasEmbedLyric: existing?.hasEmbedLyric || false
     }
 
-    customIndexManager.set(username, filename, updatedItem)
+    if (writeOptions?.writeLyric !== false) {
+        const lyricFetcherFn = getLyricFetcher()
+        if (lyricFetcherFn && !fs.existsSync(diskLrcPath)) {
+            try {
+                const lrcText = await lyricFetcherFn({
+                    source: linkedSource,
+                    songmid: updatedItem.songmid || updatedItem.id,
+                    id: updatedItem.id,
+                    name: updatedItem.name,
+                    singer: updatedItem.singer,
+                    albumName: updatedItem.album,
+                    interval: updatedItem.interval,
+                }, username)
+                if (lrcText && lrcText.trim()) {
+                    fs.writeFileSync(diskLrcPath, lrcText, 'utf8')
+                    updatedItem.hasLyric = true
+                    updatedItem.lyricFilename = diskLrcRel
+                }
+            } catch { /* best-effort */ }
+        }
+    }
+
+    if (finalFilename !== filename) {
+        customIndexManager.remove(username, filename, false)
+    }
+    customIndexManager.set(username, finalFilename, updatedItem)
     customIndexManager.save(username)
+
+    // 3. 若勾选写入封面且存在远程封面 URL，下载并嵌入音频标签（与 fileCache.linkLocalFile 对齐）
+    if (allowCover && updatedItem.img && updatedItem.img.startsWith('http') && !updatedItem.img.includes('logo.svg')) {
+        await batchUpdateMetadata([finalFilename], username, {
+            writeTags: writeOptions?.writeTags !== false,
+            writeCover: true,
+        }).catch(() => { /* best-effort */ })
+    }
+
+    if (mutationItems.length > 0) {
+        emitFileMutation({
+            kind: 'moved',
+            username,
+            folder: 'custom',
+            dir: customDir,
+            source: 'linkCustomSong',
+            items: mutationItems,
+        })
+    }
 
     require('./subsonicLocal').invalidateLocalCatalog(username)
     await require('./subsonicLocal').getLocalTracks(username, false, undefined, true)
-    return { success: true, message: '关联成功', data: updatedItem }
+    return { success: true, message: '关联成功', data: updatedItem, filename: finalFilename }
 }
 
 // 批量补全自定义目录音乐元信息（封面与ID3标签）
-export const batchUpdateMetadata = async (filenames: string[], username: string) => {
+export const batchUpdateMetadata = async (
+    filenames: string[],
+    username: string,
+    writeOptions?: { writeTags?: boolean; writeCover?: boolean },
+) => {
     const customDir = getCustomMusicDir(username)
     if (!customDir) throw new Error('用户未启用或未配置自定义目录')
+    const shouldWriteTags = writeOptions?.writeTags !== false
+    const shouldWriteCover = writeOptions?.writeCover !== false
 
     let successCount = 0
     let failCount = 0
@@ -682,7 +865,7 @@ export const batchUpdateMetadata = async (filenames: string[], username: string)
         try {
             let imageBuffer: Buffer | undefined
             let imageMime = 'image/jpeg'
-            const imageUrl = item?.img
+            const imageUrl = shouldWriteCover ? item?.img : undefined
             if (imageUrl && imageUrl.startsWith('http') && !imageUrl.includes('logo.svg')) {
                 const chunks: Buffer[] = []
                 const p = imageUrl.startsWith('https') ? https : http
@@ -711,10 +894,12 @@ export const batchUpdateMetadata = async (filenames: string[], username: string)
             try {
                 tagger = new MusicTagger()
                 tagger.loadPath(filePath)
-                if (item?.name) tagger.title = item.name
-                if (item?.singer) tagger.artist = item.singer
-                if (item?.album) tagger.album = item.album
-                if (imageBuffer && imageBuffer.length > 0) {
+                if (shouldWriteTags) {
+                    if (item?.name) tagger.title = item.name
+                    if (item?.singer) tagger.artist = item.singer
+                    if (item?.album) tagger.album = item.album
+                }
+                if (shouldWriteCover && imageBuffer && imageBuffer.length > 0) {
                     tagger.pictures = [new MetaPicture(imageMime, new Uint8Array(imageBuffer), 'Cover')]
                 }
                 tagger.save()
@@ -835,33 +1020,156 @@ export const batchEmbedLyric = async (filenames: string[], username: string) => 
     return { successCount, skippedCount, failCount, details }
 }
 
-// 为自定义目录保存歌词缓存 (.lrc 文件并同步索引)
+const CUSTOM_QUALITY_RANK = ['master', 'atmos_plus', 'atmos', 'hires', 'flac24bit', 'flac', '320k', '192k', '128k']
+
+const isSameCustomQualityTier = (a?: string, b?: string): boolean => {
+    if (!a || !b) return false
+    if (a === b) return true
+    return (a === 'hires' && b === 'flac24bit') || (a === 'flac24bit' && b === 'hires')
+}
+
+const stripSourcePrefix = (value: unknown, source?: string): string => {
+    const text = String(value ?? '').trim()
+    if (!text) return ''
+    if (source && text.startsWith(`${source}_`)) return text.slice(source.length + 1)
+    return text.replace(/^(tx|wy|kg|kw|mg|bd)_/, '')
+}
+
+export const matchesCustomSongIdentity = (item: CustomCacheItem, song: any): boolean => {
+    if (!item || !song) return false
+    const itemSource = String(item.source || '').trim()
+    if (!itemSource || itemSource === 'custom' || itemSource === 'local') return false
+    const songSource = String(song.source || '').trim()
+    if (songSource && itemSource !== songSource) return false
+
+    const normItemId = fileCache.normalizeSongId({ id: item.id, songmid: item.songmid, source: itemSource })
+    const normSongId = fileCache.normalizeSongId({
+        id: song.id,
+        songmid: song.songmid || song.songId,
+        source: songSource || itemSource,
+    })
+    if (normItemId && normSongId && normItemId === normSongId) return true
+
+    const itemMid = stripSourcePrefix(item.songmid || item.id, itemSource)
+    const songMid = stripSourcePrefix(song.songmid || song.songId || song.id, songSource || itemSource)
+    return Boolean(itemMid && songMid && itemMid === songMid)
+}
+
+export const checkCustomAudioCache = (songInfo: any, username?: string): {
+    exists: boolean
+    isCollision?: boolean
+    path?: string
+    filename?: string
+    foundIn?: string
+    quality?: string
+    folder?: 'custom'
+    url?: string
+} => {
+    try {
+        if (!username || username === '_open' || username === 'default') return { exists: false }
+        const root = getCustomMusicDir(username)
+        if (!root) return { exists: false }
+
+        const items = Array.from(customIndexManager.load(username).values())
+        const matched = items.filter(item => matchesCustomSongIdentity(item, songInfo))
+        if (!matched.length) return { exists: false }
+
+        const requestedQuality = songInfo.quality && songInfo.quality !== 'unknown' ? String(songInfo.quality) : ''
+        const useExact = Boolean(songInfo.exactQuality)
+        const expectedSec = fileCache.parseDurationSeconds(songInfo.interval || songInfo.meta?.interval)
+
+        const candidates = matched.filter(item => {
+            if (!item.filename) return false
+            if (useExact && requestedQuality && !isSameCustomQualityTier(item.quality, requestedQuality)) return false
+            if (expectedSec > 60) {
+                const cachedDurSec = fileCache.parseDurationSeconds(item.interval)
+                const isTeaser = (cachedDurSec > 0 && (cachedDurSec < 60 || cachedDurSec < expectedSec * 0.5)) ||
+                    (item.size > 0 && item.size < 750 * 1024 && expectedSec > 120 && item.quality === '128k')
+                if (isTeaser) return false
+            }
+            return true
+        })
+        if (!candidates.length) return { exists: false }
+
+        candidates.sort((a, b) => {
+            const aExact = requestedQuality && isSameCustomQualityTier(a.quality, requestedQuality) ? 0 : 1
+            const bExact = requestedQuality && isSameCustomQualityTier(b.quality, requestedQuality) ? 0 : 1
+            if (aExact !== bExact) return aExact - bExact
+            const aRank = CUSTOM_QUALITY_RANK.indexOf(a.quality)
+            const bRank = CUSTOM_QUALITY_RANK.indexOf(b.quality)
+            return (aRank < 0 ? 99 : aRank) - (bRank < 0 ? 99 : bRank)
+        })
+
+        const realBase = fs.realpathSync(root)
+        for (const item of candidates) {
+            const safePath = resolveSafePath(root, item.filename)
+            if (!safePath || !fs.existsSync(safePath)) continue
+            let realPath: string
+            try {
+                realPath = fs.realpathSync(safePath)
+            } catch {
+                continue
+            }
+            if (!realPath.startsWith(realBase + path.sep)) continue
+            const stat = fs.statSync(realPath)
+            if (!stat.isFile() || stat.size <= 0) continue
+            return {
+                exists: true,
+                path: realPath,
+                filename: item.filename,
+                foundIn: username,
+                quality: item.quality,
+                folder: 'custom',
+                url: `/api/music/custom/file?filename=${encodeURIComponent(item.filename)}&user=${encodeURIComponent(username)}`
+            }
+        }
+    } catch (e) {
+        console.error('[自定义音乐] 检查自定义目录音频缓存异常:', e)
+    }
+    return { exists: false }
+}
+
+// 查找自定义目录歌词缓存（.lrc 文件，按需回退内嵌歌词）
 export const checkCustomLyricCache = (song: any, username: string): { exists: boolean; content?: any } => {
     try {
         const root = getCustomMusicDir(username)
         if (!root) return { exists: false }
         const items = Array.from(customIndexManager.load(username).values())
-        const item = items.find(item => (song.id && item.id === song.id && (!song.strictIdentity || item.source === song.source)) || (song.source && item.source === song.source && song.songmid && String(item.songmid) === String(song.songmid)))
-            || (!song.strictIdentity && items.find(item => song.name && song.singer && item.name === song.name && item.singer === song.singer && (!song.source || item.source === song.source)))
+        const targetName = String(song.name || '').toLowerCase()
+        const targetSinger = String(song.singer || '').toLowerCase()
+        const item = items.find(entry => matchesCustomSongIdentity(entry, song))
+            || (!song.strictIdentity && targetName && targetSinger
+                ? items.find(entry =>
+                    entry.name.toLowerCase() === targetName &&
+                    entry.singer.toLowerCase() === targetSinger &&
+                    (!song.source || entry.source === song.source)
+                )
+                : undefined)
         if (!item) return { exists: false }
+        const base = fs.realpathSync(root)
         const file = resolveSafePath(root, item.filename.replace(/\.[^.]+$/, '.lrc'))
-        if (!file || !fs.existsSync(file)) {
-            if (song.includeEmbedded) {
-                const audio = resolveSafePath(root, item.filename)
-                let tagger: any
-                try {
-                    if (!audio) return { exists: false }
-                    tagger = new MusicTagger()
-                    tagger.loadPath(audio)
-                    if (tagger.lyrics?.trim()) return { exists: true, content: parseLyrics(tagger.lyrics) }
-                } finally { try { tagger?.dispose() } catch {} }
+        if (file && fs.existsSync(file)) {
+            const real = fs.realpathSync(file)
+            if (real.startsWith(base + path.sep)) {
+                const content = parseLyrics(fs.readFileSync(real, 'utf8').replace(/^\uFEFF/, ''))
+                if (content.lyric?.trim()) return { exists: true, content }
             }
-            return { exists: false }
         }
-        const real = fs.realpathSync(file), base = fs.realpathSync(root)
-        if (!real.startsWith(base + path.sep)) return { exists: false }
-        const content = parseLyrics(fs.readFileSync(real, 'utf8').replace(/^\uFEFF/, ''))
-        return content.lyric?.trim() ? { exists: true, content } : { exists: false }
+        if (song.includeEmbedded) {
+            const audio = resolveSafePath(root, item.filename)
+            if (audio && fs.existsSync(audio)) {
+                const realAudio = fs.realpathSync(audio)
+                if (realAudio.startsWith(base + path.sep)) {
+                    let tagger: any
+                    try {
+                        tagger = new MusicTagger()
+                        tagger.loadPath(realAudio)
+                        if (tagger.lyrics?.trim()) return { exists: true, content: parseLyrics(tagger.lyrics) }
+                    } finally { try { tagger?.dispose() } catch {} }
+                }
+            }
+        }
+        return { exists: false }
     } catch { return { exists: false } }
 }
 
@@ -871,22 +1179,11 @@ export const saveCustomLyricCache = (songInfo: any, lyricsObj: any, username: st
         if (!customDir) return false
 
         const index = customIndexManager.load(username)
-        // 查找匹配项：优先 filename，其次 songmid/id
-        let matchedItem: CustomCacheItem | undefined
-        for (const item of Array.from(index.values())) {
-            if (songInfo.filename && item.filename === songInfo.filename) {
-                matchedItem = item
-                break
-            }
-            if (songInfo.songmid && item.songmid === songInfo.songmid) {
-                matchedItem = item
-                break
-            }
-            if (songInfo.id && item.id === songInfo.id) {
-                matchedItem = item
-                break
-            }
-        }
+        const values = Array.from(index.values())
+        // 查找匹配项：优先 filename，其次归一化 source+id/songmid
+        const matchedItem: CustomCacheItem | undefined =
+            (songInfo.filename ? values.find(item => item.filename === songInfo.filename) : undefined)
+            || values.find(item => matchesCustomSongIdentity(item, songInfo))
 
         if (!matchedItem) return false
 
@@ -954,7 +1251,12 @@ export const replaceCustomMusicItem = async (
     }
     const oldAudioSize = fs.statSync(oldAudioPath).size
 
-    const stageUsername = remasterStaging.create(username, fileCache.getUserNamingPattern(username))
+    const stageUsername = remasterStaging.create(
+        username,
+        fileCache.getUserNamingPattern(username),
+        fileCache.getUserCustomNamingTemplate(username),
+        fileCache.getUserDownloadDirTemplate(username),
+    )
     const backupSuffix = `.remaster-${crypto.randomBytes(6).toString('hex')}.bak`
     const oldAudioBackup = oldAudioPath + backupSuffix
 
@@ -1000,6 +1302,9 @@ export const replaceCustomMusicItem = async (
 
         targetAudioPath = resolveSafePath(customDir, targetAudioFilename)!
         targetLyricPath = resolveSafePath(customDir, targetLyricFilename)!
+        if (targetAudioPath !== oldAudioPath && fs.existsSync(targetAudioPath)) {
+            throw new Error(`目标文件已存在，已取消替换以避免覆盖: ${targetAudioFilename}`)
+        }
 
         // 备份旧音频
         fs.renameSync(oldAudioPath, oldAudioBackup)
@@ -1141,4 +1446,121 @@ export const replaceCustomMusicItem = async (
         } catch (e) { console.warn('[自定义音乐] 清理洗版暂存目录失败:', e) }
     }
 }
+
+const resolveRealOrPath = (targetPath: string): string => {
+    const resolved = path.resolve(targetPath)
+    try {
+        return fs.realpathSync(resolved)
+    } catch {
+        try {
+            return path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved))
+        } catch {
+            return resolved
+        }
+    }
+}
+
+/**
+ * 同步迁移自定义目录索引（供整理/重命名/分类移动等文件变更事件联动，防止关联丢失）
+ */
+export const reconcileCustomIndexOnMove = (event: FileMutationEvent): number => {
+    if (!event || event.kind !== 'moved' || event.folder === 'custom' || !Array.isArray(event.items) || event.items.length === 0) {
+        return 0
+    }
+    const candidateUsers = new Set<string>()
+    const users = (global.lx?.config?.users as Array<{ name?: string; enableCustomMusicDir?: boolean; customMusicDir?: string }> | undefined) || []
+    for (const u of users) {
+        if (u?.name && u.enableCustomMusicDir && u.customMusicDir) candidateUsers.add(u.name)
+    }
+
+    let totalMigrated = 0
+    for (const user of candidateUsers) {
+        const customDir = getCustomMusicDir(user)
+        if (!customDir) continue
+        const resolvedCustomDir = resolveRealOrPath(customDir)
+        const toCustomRel = (absPath?: string): string | null => {
+            if (!absPath) return null
+            const resolved = resolveRealOrPath(absPath)
+            const rel = path.relative(resolvedCustomDir, resolved).replace(/\\/g, '/')
+            if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null
+            return rel
+        }
+
+        const index = customIndexManager.load(user)
+        let changed = false
+
+        // 先处理音频移动
+        for (const item of event.items) {
+            if (item.isLyric) continue
+            const oldAbs = item.oldLocalPath || (event.dir && item.oldFilename ? path.join(event.dir, item.oldFilename) : undefined)
+            const newAbs = item.newLocalPath || ((event.targetDir || event.dir) && item.newFilename ? path.join(event.targetDir || event.dir, item.newFilename) : undefined)
+            const oldRel = toCustomRel(oldAbs)
+            const newRel = toCustomRel(newAbs)
+            if (!oldRel || !newRel || oldRel === newRel) continue
+
+            let oldKey: string | undefined = index.has(oldRel) ? oldRel : undefined
+            let existing = oldKey ? index.get(oldKey) : undefined
+            if (!existing) {
+                for (const [k, candidate] of index.entries()) {
+                    if (candidate?.filename === oldRel) {
+                        oldKey = k
+                        existing = candidate
+                        break
+                    }
+                }
+            }
+            if (!existing || !oldKey) continue
+
+            const nextSubDir = path.posix.dirname(newRel)
+            const nextSubPath = nextSubDir === '.' ? '' : nextSubDir
+            const nextStat = newAbs && fs.existsSync(newAbs) ? (() => { try { return fs.statSync(newAbs) } catch { return null } })() : null
+
+            // 若新音频旁存在同名 .lrc，自动对齐 lyricFilename 与 hasLyric
+            const expectedLrcRel = newRel.replace(/\.[^/.]+$/, '') + '.lrc'
+            const expectedLrcAbs = newAbs ? newAbs.replace(/\.[^/.]+$/, '') + '.lrc' : ''
+            const hasSiblingLrc = Boolean(expectedLrcAbs && fs.existsSync(expectedLrcAbs))
+
+            const updated: CustomCacheItem = {
+                ...existing,
+                filename: newRel,
+                subPath: nextSubPath,
+                ...(nextStat ? { mtime: nextStat.mtimeMs, size: nextStat.size } : {}),
+                ...(hasSiblingLrc ? { hasLyric: true, lyricFilename: expectedLrcRel } : {}),
+            }
+            index.delete(oldKey)
+            index.set(newRel, updated)
+            changed = true
+            totalMigrated++
+        }
+
+        // 再同步更新显式广播的歌词路径引用
+        for (const item of event.items) {
+            if (!item.isLyric) continue
+            const oldLrcAbs = item.oldLocalPath || (event.dir && item.oldFilename ? path.join(event.dir, item.oldFilename) : undefined)
+            const newLrcAbs = item.newLocalPath || ((event.targetDir || event.dir) && item.newFilename ? path.join(event.targetDir || event.dir, item.newFilename) : undefined)
+            const oldLrcRel = toCustomRel(oldLrcAbs)
+            const newLrcRel = toCustomRel(newLrcAbs)
+            if (!oldLrcRel || !newLrcRel || oldLrcRel === newLrcRel) continue
+            for (const entry of index.values()) {
+                if (entry.lyricFilename === oldLrcRel) {
+                    entry.lyricFilename = newLrcRel
+                    entry.hasLyric = true
+                    changed = true
+                }
+            }
+        }
+
+        if (changed) {
+            customIndexManager.save(user)
+            try {
+                require('./subsonicLocal').invalidateLocalCatalog(user)
+            } catch { /* ignore */ }
+        }
+    }
+    return totalMigrated
+}
+
+onFileMutation((event) => {
+    reconcileCustomIndexOnMove(event)
+})
 
