@@ -50,9 +50,19 @@ export function loadOfficialRadios(): OfficialRadioStore {
           version: raw.version ?? 1,
           updatedAt: raw.updatedAt,
           source: raw.source,
-          stations: raw.stations.filter(
-            (s: any) => s && typeof s.id === 'string' && typeof s.name === 'string' && typeof s.streamUrl === 'string',
-          ),
+          stations: raw.stations
+            .filter(
+              (s: any) => s && typeof s.id === 'string' && typeof s.name === 'string'
+                && typeof s.streamUrl === 'string' && /^https?:\/\//i.test(s.streamUrl.trim()),
+            )
+            .map((s: any) => ({
+              id: s.id,
+              name: s.name,
+              streamUrl: s.streamUrl.trim(),
+              group: typeof s.group === 'string' ? s.group : '',
+              homepageUrl: typeof s.homepageUrl === 'string' ? s.homepageUrl : '',
+              coverArt: typeof s.coverArt === 'string' ? s.coverArt : '',
+            })),
         }
       }
     }
@@ -70,7 +80,10 @@ export function saveOfficialRadios(store: OfficialRadioStore): void {
   const dir = path.dirname(file)
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
   store.updatedAt = new Date().toISOString().replace('T', ' ').slice(0, 19)
-  fs.writeFileSync(file, JSON.stringify(store, null, 2), 'utf-8')
+  // 原子写：先写同目录临时文件再 rename，避免中途失败损坏已有电台列表
+  const tmp = `${file}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf-8')
+  fs.renameSync(tmp, file)
   cache = null // 清缓存，下次 loadOfficialRadios 会重读
 }
 
