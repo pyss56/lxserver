@@ -2229,24 +2229,6 @@ document.addEventListener('DOMContentLoaded', () => {
             viewPlayerDetail.addEventListener(evt, wakeUpLyricsBtn, { passive: true });
         });
     }
-
-    // 移动端/桌面端屏幕操作时唤醒收起按钮并重置自动隐藏倒计时（复用上方 viewPlayerDetail，避免同一作用域重复 const 声明）
-    if (viewPlayerDetail) {
-        const wakeUpLyricsBtn = () => {
-            if (!isLyricViewOpen) return;
-            const toggleBtn = document.getElementById('btn-toggle-lyrics');
-            if (toggleBtn) {
-                if (toggleBtn.classList.contains('faint')) {
-                    toggleBtn.classList.remove('faint');
-                }
-                startToggleLyricsBtnTimer();
-            }
-        };
-
-        ['touchstart', 'touchmove', 'click', 'mousemove'].forEach(evt => {
-            viewPlayerDetail.addEventListener(evt, wakeUpLyricsBtn, { passive: true });
-        });
-    }
 });
 
 // ==================== 播放队列 (Queue) 逻辑 ====================
