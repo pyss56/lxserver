@@ -2230,8 +2230,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // 移动端/桌面端屏幕操作时唤醒收起按钮并重置自动隐藏倒计时
-    const viewPlayerDetail = document.getElementById('view-player-detail');
+    // 移动端/桌面端屏幕操作时唤醒收起按钮并重置自动隐藏倒计时（复用上方 viewPlayerDetail，避免同一作用域重复 const 声明）
     if (viewPlayerDetail) {
         const wakeUpLyricsBtn = () => {
             if (!isLyricViewOpen) return;
