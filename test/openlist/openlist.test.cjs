@@ -950,7 +950,7 @@ test('Subsonic OpenList delivery uses the production stream handler', async t =>
   const vm = require('node:vm')
   const { transformSync } = require('esbuild')
   const sourceText = fs.readFileSync(path.join(__dirname, '../../src/server/integrations/subsonic.ts'), 'utf8')
-  const names = ['handleStream', 'getCacheProbeOrder', 'getRequestedAudioFormat', 'shouldTranscodeFormat', 'getSourceContainer', 'isQualityOverCap']
+  const names = ['handleStream', 'getCacheProbeOrder', 'getRequestedAudioFormat', 'shouldTranscodeFormat', 'getSourceContainer', 'isQualityOverCap', 'isTranscodeCacheOutputEnabled', 'resolveSongMetaOrDefault', 'findLocalCacheInput', 'findOpenlistHit', 'deliverOpenlistStream', 'backfillIntervalFromUrl', 'makeTranscodeRedirectFallback', 'resolveTranscodeFallbackUrl', 'resolveHighestQuality', 'transcodeChain', 'scheduleDeliveryCache']
   // Run the original private methods without booting unrelated music providers or user spaces.
   const methods = names.map(name => {
     const start = sourceText.search(new RegExp('    private (?:async )?' + name + '\\('))
@@ -980,7 +980,7 @@ test('Subsonic OpenList delivery uses the production stream handler', async t =>
     module: { exports: {} }, global, URL, URLSearchParams, AbortController, AbortSignal,
     Readable: require('node:stream').Readable, pipeline: require('node:stream/promises').pipeline,
     fetch, clearTimeout, setTimeout: (fn, ms) => setTimeout(fn, ms === 30000 ? 30 : ms),
-    subsonicLog: { debug() {}, warn() {}, error() {} },
+    subsonicLog: { debug() {}, info() {}, warn() {}, error() {} },
     checkCache: () => ({ exists: false }), getFileName: () => 'song',
     resolveOpenlistCacheEntry: async (_user, folder, _base, song) => folder === cloudFolder && song.quality === cloudQuality ? { url: upstreamBase + cloudPath, filename: 'song.' + (cloudQuality === 'flac' ? 'flac' : 'mp3'), quality: cloudQuality } : null,
     safeRedirect: (res, url) => { res.writeHead(302, { Location: url }); res.end() },
@@ -1023,6 +1023,7 @@ test('Subsonic OpenList delivery uses the production stream handler', async t =>
   })
   await t.test('proxy falls back before headers if upstream ignores Range', async () => {
     cloudPath = '/ignore-range'
+    fallback = 0
     const response = await fetch(endpoint, { headers: { Range: 'bytes=1-3' }, redirect: 'manual' })
     assert.equal(response.status, 302); assert.equal(response.headers.get('location'), 'https://platform.example/song.mp3'); assert.equal(fallback, 1)
   })

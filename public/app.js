@@ -303,6 +303,13 @@ class App {
         document.querySelector('input[name="subsonic.localPlaylist"]')?.addEventListener('change', () => {
             this.toggleSubsonicCustomPlaylistVisibility();
         });
+        document.querySelector('input[name="subsonic.cacheOnPlay"]')?.addEventListener('change', (e) => {
+            const el = document.querySelector('input[name="subsonic.transcode.cacheOutput"]');
+            if (!el) return;
+            // 联动约束：主开关「播放时触发服务器缓存」关闭时，缓存转码产物视为不生效
+            if (!e.target.checked) el.checked = false;
+            el.disabled = !e.target.checked;
+        });
         document.querySelector('input[name="webdav.enable"]')?.addEventListener('change', () => {
             this.toggleWebdavVisibility();
         });
@@ -4462,6 +4469,12 @@ class App {
             if (form.elements['subsonic.transcode.maxConcurrent']) {
                 form.elements['subsonic.transcode.maxConcurrent'].value = config['subsonic.transcode.maxConcurrent'] ?? 2;
             }
+            if (form.elements['subsonic.transcode.cacheOutput']) {
+                const cacheOnPlayEl = form.elements['subsonic.cacheOnPlay'];
+                const cacheOnPlayOn = cacheOnPlayEl ? cacheOnPlayEl.checked : config['subsonic.cacheOnPlay'] === true;
+                form.elements['subsonic.transcode.cacheOutput'].checked = cacheOnPlayOn && config['subsonic.transcode.cacheOutput'] === true;
+                form.elements['subsonic.transcode.cacheOutput'].disabled = !cacheOnPlayOn;
+            }
             const ffmpegStatusEl = document.getElementById('subsonic-ffmpeg-status');
             if (ffmpegStatusEl && config.subsonicFfmpegStatus) {
                 const st = config.subsonicFfmpegStatus;
@@ -4536,8 +4549,14 @@ class App {
             'subsonic.transcode.enabled': formData.get('subsonic.transcode.enabled') === 'on',
             'subsonic.transcode.format': (formData.get('subsonic.transcode.format') || 'mp3').trim(),
             'subsonic.transcode.maxConcurrent': Math.max(1, Math.min(16, parseInt(formData.get('subsonic.transcode.maxConcurrent') || '2', 10) || 2)),
+            'subsonic.transcode.cacheOutput': formData.get('subsonic.cacheOnPlay') === 'on' && formData.get('subsonic.transcode.cacheOutput') === 'on',
             'singer.sourcePriority': formData.get('singer.sourcePriority'),
         };
+        // [校验] 缓存转码产物仅在「播放时触发服务器缓存」开启时才允许开启（主开关关闭时视为不生效）
+        if (config['subsonic.transcode.cacheOutput'] && !config['subsonic.cacheOnPlay']) {
+            showError('已开启「缓存转码产物并上传 OpenList」，需同时开启「播放时触发服务器缓存」。');
+            return;
+        }
         // [校验] 启用独立监听端口时，端口必须是 1-65535 的合法整数，否则独立监听无法启动；
         // 校验不通过则中止保存并提示，不再向服务端发送请求
         if (config['subsonic.standalone']) {

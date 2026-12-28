@@ -10531,6 +10531,7 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
             'subsonic.transcode.enabled': global.lx.config['subsonic.transcode.enabled'] === true,
             'subsonic.transcode.format': global.lx.config['subsonic.transcode.format'] || 'mp3',
             'subsonic.transcode.maxConcurrent': global.lx.config['subsonic.transcode.maxConcurrent'] ?? 2,
+            'subsonic.transcode.cacheOutput': global.lx.config['subsonic.cacheOnPlay'] === true && global.lx.config['subsonic.transcode.cacheOutput'] === true,
             'singer.sourcePriority': (global.lx.config['singer.sourcePriority'] || ['tx', 'wy']).join(','),
             'artist.maxFetchPages': global.lx.config['artist.maxFetchPages'] ?? 20,
             'system.allowUnsafeVM': global.lx.config['system.allowUnsafeVM'] || false,
@@ -10963,6 +10964,15 @@ const handleStartServer = async (port = 9527, ip = '0.0.0.0') => await new Promi
                 global.lx.config['subsonic.transcode.maxConcurrent'] = Number.isFinite(mc) && mc >= 1
                   ? Math.min(Math.floor(mc), 16)
                   : 2
+              }
+              if (newConfig['subsonic.transcode.cacheOutput'] !== undefined) {
+                // 联动约束：仅在「播放时触发服务器缓存」(subsonic.cacheOnPlay) 开启时才允许开启
+                global.lx.config['subsonic.transcode.cacheOutput'] = newConfig['subsonic.transcode.cacheOutput'] === true
+                  && global.lx.config['subsonic.cacheOnPlay'] === true
+              }
+              // 主开关关闭时新开关视为不生效
+              if (global.lx.config['subsonic.cacheOnPlay'] !== true && global.lx.config['subsonic.transcode.cacheOutput'] === true) {
+                global.lx.config['subsonic.transcode.cacheOutput'] = false
               }
               if (global.lx.config['subsonic.transcode.enabled'] === true) {
                 void ensureFfmpegBinary()

@@ -83,6 +83,7 @@ GET /rest/ping.view?u=<user>&t=<token>&s=<salt>&v=1.16.1&c=<client>&f=json
 | `subsonic.transcode.enabled` | `false` | 服务端转码总开关 |
 | `subsonic.transcode.format` | `mp3` | 目标格式，可选 `mp3`、`opus`、`aac` |
 | `subsonic.transcode.maxConcurrent` | `2` | 同时转码任务上限 |
+| `subsonic.transcode.cacheOutput` | `false` | 是否缓存转码产物（边转边写临时文件，完成后登记本地缓存并按 OpenList 规则上传）；仅 `subsonic.cacheOnPlay` 开启时生效 |
 
 转码需要可用的 ffmpeg。`stream` / `download` 可结合客户端码率要求选择转码；`timeOffset` 使用秒。OpenSubsonic 的 `getTranscodeDecision` / `getTranscodeStream` 提供转码决策和签名参数。
 

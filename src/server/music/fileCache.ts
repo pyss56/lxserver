@@ -4566,6 +4566,62 @@ const getAvailableRemasterTarget = (
     throw new Error('无法生成不冲突的目标文件名')
 }
 
+/**
+ * 把服务端转码产物（已边转边写入临时文件）登记为本地 cache 缓存文件。
+ * 文件名/缓存键与 downloadAndCache 一致（键=请求音质），落盘后由既有 fileCachedUploadListeners
+ * 按 OpenList 配置决定是否上传（受 openlist.enable / 用户缓存规则 / onlyPlayed 等既有开关约束）。
+ * 返回 null 表示无法登记（调用方负责清理临时文件）。
+ */
+export const saveTranscodedCacheFile = (
+    songInfo: any,
+    quality: string,
+    username: string,
+    tempPath: string,
+    targetFormat: string,
+): { filename: string; fullPath: string; size: number } | null => {
+    if (!tempPath || !fs.existsSync(tempPath)) return null
+    const normalizedUsername = (username && username !== 'default') ? username : '_open'
+    const fmt = String(targetFormat || 'mp3').toLowerCase()
+    const ext = fmt === 'opus' ? 'opus' : fmt === 'aac' ? 'aac' : 'mp3'
+    const dir = getCacheDir(normalizedUsername, false)
+    const baseName = getFileName(songInfo, quality, false, normalizedUsername)
+    const filename = `${baseName}.${ext}`
+    const fullPath = path.join(dir, filename)
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true })
+    fs.renameSync(tempPath, fullPath)
+    const metadata = extractSongMetadata(songInfo)
+    const id = metadata.id || String(songInfo.id || songInfo.songmid)
+    const stat = fs.statSync(fullPath)
+    indexManager.update(normalizedUsername, {
+        id, songmid: id, name: metadata.name, singer: metadata.singer,
+        album: metadata.album, albumId: metadata.albumId, img: metadata.img,
+        albumArtist: songInfo.albumArtist || songInfo.meta?.albumArtist,
+        year: songInfo.year ?? songInfo.meta?.year,
+        genre: songInfo.genre || songInfo.meta?.genre,
+        language: songInfo.language || songInfo.meta?.language,
+        company: songInfo.company || songInfo.meta?.company,
+        track: songInfo.track ?? songInfo.trackNumber ?? songInfo.meta?.track,
+        disc: songInfo.disc ?? songInfo.discNumber ?? songInfo.meta?.disc,
+        interval: metadata.interval, source: metadata.source,
+        requestedSource: metadata.source, downloadSource: metadata.source, sourceName: songInfo.sourceName,
+        quality, filename, subPath: '', folder: 'cache', mtime: Date.now(), size: stat.size,
+        ext, hasCover: false, hasLyric: false,
+        audioContainer: ext,
+        nativeIds: extractNativeIds(songInfo),
+    }, 'cache')
+    const lxU = (globalThis as any).lx
+    if (lxU?.fileCachedUploadListeners?.length) {
+        for (const fn of lxU.fileCachedUploadListeners) {
+            try {
+                fn({ user: normalizedUsername, folderType: 'cache', localPath: fullPath, meta: { source: metadata.source, songmid: id, quality, origin: 'platform' } })
+            } catch (e) {
+                console.warn('[fileCache] fileCachedUpload listener error:', e)
+            }
+        }
+    }
+    return { filename, fullPath, size: stat.size }
+}
+
 export const getDownloadedMusicItems = async (username?: string) => {
     const normalizedUsername = normalizeCacheUsername(username)
     await syncCacheIndex(normalizedUsername, ['music'])

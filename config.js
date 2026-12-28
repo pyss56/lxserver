@@ -393,6 +393,10 @@ module.exports = {
   // Subsonic 服务端转码最大并发数 (1-16，防止 CPU 过载)
   "subsonic.transcode.maxConcurrent": 2,
 
+  // 是否缓存转码产物文件（边转码边写临时文件，完成后登记本地缓存并按既有 OpenList 规则上传；
+  // 默认关闭。仅在「播放时触发服务器缓存」subsonic.cacheOnPlay 开启时生效，否则视为关闭）
+  "subsonic.transcode.cacheOutput": false,
+
   // 歌手信息源优先级 (多个源用逗号分隔，如 tx,wy)
   // 环境变量: SINGER_SOURCE_PRIORITY
   "singer.sourcePriority": [

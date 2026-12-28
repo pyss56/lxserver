@@ -567,6 +567,7 @@ docker compose logs --tail=100
 | `subsonic.transcode.enabled` | 是否启用 Subsonic 服务端 `ffmpeg` 音频转码，默认 `false` |
 | `subsonic.transcode.format` | Subsonic 服务端转码目标格式（`mp3` / `opus` / `aac`），默认 `mp3` |
 | `subsonic.transcode.maxConcurrent` | Subsonic 服务端转码最大并发数，默认 `2` |
+| `subsonic.transcode.cacheOutput` | 是否缓存转码产物，默认 `false`；仅 `subsonic.cacheOnPlay` 开启时生效，完成后登记本地缓存并按 OpenList 规则上传 |
 | `subsonic.publicLyricFallback` | 本地 `.lrc`、内嵌歌词及国内源未命中时是否启用 Subsonic 公开词库兜底（`LyricsPlus` / `LRCLIB`），默认 `true` |
 | `openlist.onlyPlayed`、`openlist.onlyPlayedCompleted` | 仅上传收到 Subsonic 播放上报（或完整播完）的缓存，默认 `false` |
 | `openlist.signExpireHours` | OpenList `/d/` 签名直链有效期（小时），默认 `6` |

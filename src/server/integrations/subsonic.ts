@@ -9,7 +9,7 @@ import { URL } from 'url'
 import { getUserSpace, getUserDirname, getUserConfig } from '@/user'
 import { createRatingSnapshot, withMetaLock } from '../rating/ratingSnapshot'
 import { callUserApiGetMusicUrl } from '@/server/sources/userApi'
-import { downloadAndCache, checkCache, serveCacheFile, getFileName, getSubPath, getCacheDir, getCacheCover } from '@/server/music/fileCache'
+import { downloadAndCache, checkCache, serveCacheFile, getFileName, getSubPath, getCacheDir, getCacheCover, saveTranscodedCacheFile } from '@/server/music/fileCache'
 import { resolveOpenlistCacheEntry, onSongPlayed, onExplicitDownload, isOpenlistCacheFirstEnabled } from '@/server/openlist/openlistBackup'
 import {
     getSingerPic, getSingerDetail, getSingerMid, nameSimilarity,
@@ -73,6 +73,10 @@ function briefErrorText(err: any, max = 200): string {
 // getTranscodeDecision 下发 transcodeParams，客户端原样回传给 getTranscodeStream。
 // 规范要求该值是「服务器内部值、已正确转义」，因此这里做成签名令牌（防篡改 + 可过期）。
 const TRANSCODE_PARAM_TTL = 30 * 60 * 1000
+// 服务端转码等待 ffmpeg 首块输出的上限(毫秒):超时按失败处理(回源降级 / 502),避免客户端长挂
+const TRANSCODE_FIRST_CHUNK_TIMEOUT_MS = 15 * 1000
+// 转码失败时保留的 ffmpeg stderr 尾部长度(便于失败日志定位,不依赖 debug 开关)
+const TRANSCODE_STDERR_TAIL_MAX = 2048
 
 function signTranscodeParams(payload: Record<string, any>): string {
     const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
@@ -6166,7 +6170,8 @@ class SubsonicHandler {
                 const c = checkCache({ source, songmid, id: mediaId, quality: q, exactQuality: true }, username, false)
                 if (c.exists && c.path) {
                     subsonicLog.debug(`[Subsonic] getTranscodeStream hit local cache for ${mediaId} (${c.quality || q}): ${c.filename} (${c.folder})`)
-                    await this.transcodeStream(req, res, c.path, bitrate, format, offset, targetFormat)
+                    await this.transcodeStream(req, res, c.path, bitrate, format, offset, targetFormat,
+                        this.makeTranscodeRedirectFallback(res, () => this.resolveTranscodeFallbackUrl(source, songmid, mediaId, musicInfo, 'flac', 0, username)))
                     return
                 }
             }
@@ -6181,7 +6186,8 @@ class SubsonicHandler {
         if (!result?.url) return this.sendError(res, 0, 'Could not resolve music URL', format, 502)
 
         subsonicLog.debug(`[Subsonic] getTranscodeStream: ${mediaId} -> ${targetFormat}@${bitrate}k offset=${offset}s (user=${username})`)
-        await this.transcodeStream(req, res, result.url, bitrate, format, offset, targetFormat)
+        await this.transcodeStream(req, res, result.url, bitrate, format, offset, targetFormat,
+            this.makeTranscodeRedirectFallback(res, () => this.resolveTranscodeFallbackUrl(source, songmid, mediaId, musicInfo, 'flac', 0, username)))
     }
 
     private async handleStream(
@@ -6264,167 +6270,56 @@ class SubsonicHandler {
                 try { onExplicitDownload(username, [String(id).replace(/^(al-|ar-|tr-|sg-|mg-)/, '')]) } catch { /* ignore */ }
             }
 
-            // 本地缓存优先播放：受 subsonic.playCacheFirst 开关控制(默认开启)。
-            // 按确定性规则探测缓存(精确优先 + cap 内降序, 见 getCacheProbeOrder)，命中即直接回传本地文件；
-            // 播放与下载共用此逻辑，仅在投递层做附件头区分，不针对 download 做特殊降级。
-            if (global.lx.config['subsonic.playCacheFirst'] !== false) {
-                const probe = this.getCacheProbeOrder(
-                    quality,
-                    maxBitrate,
-                    this.getRequestedAudioFormat(params),
-                    Boolean(global.lx.config['subsonic.transcode.enabled']),
-                )
+            // ── 选源优先级（「无需转码即可播放」绝对优先于「来源偏好」） ──
+            //  顺位 1 本地缓存（格式/码率匹配）→ 直接播放；
+            //  顺位 2 OpenList 备份（格式/码率匹配）→ 302 / sign 预检 / proxy 直接播放；
+            //  顺位 3 音乐平台（严格 ≤ maxBitrate 且容器匹配）→ 直接拉取播放（按既有开关落盘缓存/上传 OpenList）；
+            //  —— 1~3 均无「直接可播」音源且 subsonic.transcode.enabled 开启时才进入转码层 ——
+            //  顺位 4 本地缓存（转码输入）→ 顺位 5 OpenList 备份（转码输入）→ 顺位 6 音乐平台（转码输入），逐级回退。
+            //  timeOffset>0 无法直接播放，直接进入转码层。
+            const transcodeEnabled = global.lx.config['subsonic.transcode.enabled'] === true
+            const reqFmt = this.getRequestedAudioFormat(params)
+            const directAllowed = timeOffsetSec === 0
+            const playCacheFirst = global.lx.config['subsonic.playCacheFirst'] !== false
+
+            // [顺位 1] 本地缓存：存在符合格式/码率的文件 → 直接播放
+            if (playCacheFirst && directAllowed) {
+                const probe = this.getCacheProbeOrder(quality, maxBitrate, reqFmt, false)
                 for (const q of probe.qualities) {
                     const c = checkCache({ source, songmid, id, quality: q, exactQuality: true }, username, false)
-                    if (c.exists && c.filename) {
-                        subsonicLog.debug(`[Subsonic] ${method} hit local cache for ${id} (${c.quality || q}): ${c.filename} (${c.folder})`)
-                        // 命中缓存但客户端音频格式/码率上限/断点位置需要转码 → 走服务端转码（需 subsonic.transcode.enabled 开启）
-                        const needTranscode = this.shouldTranscodeFormat(params, c.filename) ||
-                            this.isQualityOverCap(c.quality || q, maxBitrate) ||
-                            timeOffsetSec > 0
-                        if (needTranscode && global.lx.config['subsonic.transcode.enabled']) {
-                            const tcBitrate = maxBitrate === 0 ? 320 : maxBitrate
-                            await this.transcodeStream(req, res, c.path || c.filename, tcBitrate, format, timeOffsetSec, this.getRequestedAudioFormat(params))
-                            return
-                        }
-                        if (c.folder === 'custom') {
-                            return serveCustomFile(req, res, c.filename, username)
-                        }
-                        return serveCacheFile(req, res, c.filename, username, c.folder === 'music' ? 'music' : 'cache')
+                    if (!c.exists || !c.filename) continue
+                    const mismatch = this.shouldTranscodeFormat(params, c.filename) || this.isQualityOverCap(c.quality || q, maxBitrate)
+                    // 转码开启时：格式/码率不匹配的缓存不在此层直接播放（不拿不匹配文件直接转码，先让后续顺位接管）
+                    if (mismatch && transcodeEnabled) continue
+                    subsonicLog.debug(`[Subsonic] ${method} hit local cache for ${id} (${c.quality || q}): ${c.filename} (${c.folder})`)
+                    if (c.folder === 'custom') {
+                        return serveCustomFile(req, res, c.filename, username)
                     }
+                    return serveCacheFile(req, res, c.filename, username, c.folder === 'music' ? 'music' : 'cache')
                 }
             }
 
             // [修复] 像 star 一样：先用 findMusicById 查本地/缓存，查不到再在线回源补全真实元数据
             // （否则仅用 Subsonic 的不完整信息会导致缓存文件名为 Unknown - Unknown - ...）
-            let musicInfo: any
-            try {
-                const hit = await this.resolveSongMeta(username, id)
-                musicInfo = hit?.music || null
-            } catch (e) {
-                this.logSourceError('resolveSongMeta', `stream ${id}`, e)
-                musicInfo = null
-            }
-            if (!musicInfo) {
-                musicInfo = { source, songmid, id, meta: { songId: songmid } }
-            }
+            let musicInfo: any = await this.resolveSongMetaOrDefault(username, id, source, songmid)
 
-            // OpenList 命中后交付：本地缓存未命中但 OpenList 已有该文件时，
-            // 按「交付方式」配置决定：direct=302 直链（客户端直连，省服务器出向流量）；proxy=服务端代理转发（兼容不支持跳转的客户端）。
+            // [顺位 2] OpenList 备份：存在符合格式/码率的文件 → direct(302) / sign 预检 / proxy 直接播放。
+            // 命中但格式/码率不匹配时不得拿它直接转码：先让顺位 3 音乐平台接管，该文件仅作为转码层输入候选。
             // 仅在「缓存优先 + 优先使用 OpenList」同时开启时生效。
             const openlistPlaybackEnabled = typeof isOpenlistCacheFirstEnabled === 'function'
                 ? isOpenlistCacheFirstEnabled()
                 : (global.lx.config['openlist.playback.enable'] === true || (global.lx.config['openlist.playback.enable'] === undefined && global.lx.config['subsonic.playCacheFirstUseOpenlist'] === true))
-            if ((method === 'stream' || method === 'download') && global.lx.config['subsonic.playCacheFirst'] !== false && openlistPlaybackEnabled) {
-              let openlistHit: Awaited<ReturnType<typeof resolveOpenlistCacheEntry>> = null
-              const playbackSignal = AbortSignal.timeout(4000)
-              const cloudQualities = this.getCacheProbeOrder(
-                quality,
-                maxBitrate,
-                this.getRequestedAudioFormat(params),
-                Boolean(global.lx.config['subsonic.transcode.enabled']),
-              ).qualities
-              for (const q of cloudQualities) {
-                for (const folder of ['cache', 'music'] as const) {
-                  const openlistBase = getFileName(musicInfo, q, folder === 'music', username)
-                  const openlistSubPath = (folder === 'music' && typeof getSubPath === 'function')
-                    ? getSubPath(musicInfo, q, true, username)
-                    : ''
-                  const openlistTarget = openlistSubPath ? `${openlistSubPath}/${openlistBase}` : openlistBase
-                  openlistHit = await resolveOpenlistCacheEntry(username, folder, openlistTarget, { id: musicInfo.id || id, source, quality: q }, playbackSignal)
-                  if (openlistHit) break
+            const canUseOpenlist = (method === 'stream' || method === 'download') && playCacheFirst && openlistPlaybackEnabled
+            if (canUseOpenlist && directAllowed) {
+                const hit = await this.findOpenlistHit(musicInfo, source, songmid, id, quality, maxBitrate, params, username, false)
+                if (hit) {
+                    const mismatch = this.shouldTranscodeFormat(params, hit.filename) || this.isQualityOverCap(hit.quality, maxBitrate)
+                    if (!(mismatch && transcodeEnabled)) {
+                        const delivered = await this.deliverOpenlistStream(req, res, hit.url, id, method)
+                        if (delivered) return
+                        // 代理在响应头发出前失败 → 继续顺位 3 回源音乐平台
+                    }
                 }
-                if (openlistHit) break
-              }
-              if (openlistHit) {
-                const directUrl = openlistHit.url
-                const needTranscode = this.shouldTranscodeFormat(params, openlistHit.filename) || this.isQualityOverCap(openlistHit.quality, maxBitrate) || timeOffsetSec > 0
-                if (needTranscode && global.lx.config['subsonic.transcode.enabled']) {
-                  await this.transcodeStream(req, res, directUrl, maxBitrate || 320, format, timeOffsetSec, this.getRequestedAudioFormat(params))
-                  return
-                }
-                const delivery = (global.lx.config['subsonic.openlistDelivery'] as string) || 'direct'
-                // sign：把网盘直链 / 带签名的 OpenList /d/ 地址交给客户端直连（省服务器出向带宽）。
-                // 部分客户端不跟随 302，故先做 Range 0-0 预检，明确不可读(401/403/404/HTML)才降级服务端代理，
-                // 避免出现「客户端拿到死链后每秒重试」的情况。预检超时按既有策略视为不可判定，仍交客户端尝试。
-                let deliveryProxy = delivery === 'proxy'
-                if (delivery === 'sign') {
-                    const probe = await probeAudioUrl(directUrl)
-                    deliveryProxy = probe === 'invalid'
-                    if (deliveryProxy) subsonicLog.warn(`[Subsonic] ${method} OpenList 直链预检失败，降级服务端代理: ${id}`)
-                    else subsonicLog.debug(`[Subsonic] ${method} OpenList sign delivery probe=${probe} for ${id}`)
-                }
-                if (deliveryProxy) {
-                  try {
-                    const fwd: Record<string, string> = {
-                      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                    }
-                    if (req.headers.range) fwd['Range'] = String(req.headers.range)
-                    // 超时只限制建立响应，不能在播放 30 秒后截断整首音频。
-                    const controller = new AbortController()
-                    const timer = setTimeout(() => controller.abort(), 30000)
-                    const onDisconnect = () => controller.abort()
-                    res.once('close', onDisconnect)
-                    let upstream: Response
-                    try {
-                      upstream = await fetch(directUrl, { headers: fwd, redirect: 'follow', signal: controller.signal })
-                    } catch (e) {
-                      res.off('close', onDisconnect)
-                      throw e
-                    } finally { clearTimeout(timer) }
-                    if (req.headers.range && upstream.status !== 206 && upstream.status !== 416) {
-                      controller.abort()
-                      res.off('close', onDisconnect)
-                      throw new Error('OpenList 上游未响应 Range 请求')
-                    }
-                    if (upstream.status === 416) {
-                      controller.abort()
-                      res.off('close', onDisconnect)
-                      const cr = upstream.headers.get('content-range')
-                      res.writeHead(416, cr ? { 'Content-Range': cr } : {})
-                      res.end()
-                      return
-                    }
-                    if (!upstream.ok) {
-                      controller.abort()
-                      res.off('close', onDisconnect)
-                      throw new Error('OpenList 上游返回 ' + upstream.status)
-                    }
-                    const outHeaders: Record<string, any> = { 'Accept-Ranges': 'bytes' }
-                    const ct = upstream.headers.get('content-type'); if (ct) outHeaders['Content-Type'] = ct
-                    const cl = upstream.headers.get('content-length'); if (cl) outHeaders['Content-Length'] = cl
-                    const cr = upstream.headers.get('content-range'); if (cr) outHeaders['Content-Range'] = cr
-                    res.writeHead(upstream.status, outHeaders)
-                    if (upstream.body) {
-                      const rs = Readable.fromWeb(upstream.body as any)
-                      // 客户端断开或流出错时及时中止上游请求，避免悬挂
-                      const onClose = () => rs.destroy()
-                      res.on('close', onClose)
-                      try {
-                        await pipeline(rs, res)
-                      } catch (se: any) {
-                        subsonicLog.warn(`[Subsonic] ${method} proxy OpenList stream error for ${id}:`, se?.message || se)
-                      } finally {
-                        res.off('close', onClose)
-                        res.off('close', onDisconnect)
-                      }
-                    } else {
-                      res.end(Buffer.from(await upstream.arrayBuffer()))
-                      res.off('close', onDisconnect)
-                    }
-                    subsonicLog.debug(`[Subsonic] ${method} proxied OpenList for ${id} (status ${upstream.status})`)
-                    return
-                  } catch (e: any) {
-                    subsonicLog.warn(`[Subsonic] ${method} proxy OpenList failed for ${id}:`, e?.message || e)
-                    if (res.headersSent || res.destroyed) { res.destroy(); return }
-                    // 失败则继续走原回源逻辑
-                  }
-                } else {
-                  subsonicLog.debug(`[Subsonic] ${method} hit OpenList direct link for ${id}: ${directUrl.slice(0, 80)}`)
-                  safeRedirect(res, directUrl)
-                  return
-                }
-              }
             }
 
             // [诊断] 打印回源结果与客户端的歌曲元数据参数，便于排查 kw 等源仍为 Unknown 的问题
@@ -6485,140 +6380,83 @@ class SubsonicHandler {
                 }
             }
 
-            const transcodeEnabled = global.lx.config['subsonic.transcode.enabled']
-            // 客户端显式要求的音频格式(Subsonic format 参数);空=无格式要求
-            const reqFmt = this.getRequestedAudioFormat(params)
-            // 转码兜底触发条件: 客户端设上限(maxBitrate>0)且解析音质超上限,或客户端有格式要求而源站容器不符;
-            // 统一由 subsonic.transcode.enabled 总开关控制(已合并原 onQualityMiss 冗余开关)。
-            const wantTranscode = !!transcodeEnabled && maxBitrate > 0
-
-            let result: { url: string, quality: string, selected?: string } | null = null
-            let needTranscode = false
-            try {
-                result = await this.resolveStreamUrl(source, songmid, id, musicInfo, quality, maxBitrate, username)
-                // 严格硬上限下解析结果不应超 maxBitrate;若仍超(极端边缘)且开启转码,则转码兜底
-                if (wantTranscode && this.isQualityOverCap(result.quality, maxBitrate)) {
-                    needTranscode = true
+            // [顺位 3] 音乐平台：存在严格 ≤ maxBitrate 且容器匹配的音源 → 直接拉取播放
+            // （按既有开关落盘缓存；落盘后由 fileCachedUploadListeners 触发 OpenList 上传，下次即可命中顺位 2）
+            let platformResolved: { url: string, quality: string, selected?: string } | null = null
+            let platformError: any = null
+            if (directAllowed || !transcodeEnabled) {
+                try {
+                    platformResolved = await this.resolveStreamUrl(source, songmid, id, musicInfo, quality, maxBitrate, username)
+                } catch (e: any) {
+                    platformError = e
                 }
-                // 格式优先满足：客户端要求 format 而源站容器不符 → 转码(需开启转码)
-                if (reqFmt && transcodeEnabled) {
-                    const srcContainer = this.getSourceContainer(result.url, result.quality)
-                    if (srcContainer !== reqFmt) needTranscode = true
-                }
-            } catch (e: any) {
-                // 所有候选失败(hard 模式无低音质 / 音源无此曲):尝试取最高可用音质转码兜底
-                if (wantTranscode) {
-                    const hi = await this.resolveHighestQuality(source, songmid, id, musicInfo, username)
-                    if (hi && hi.url) {
-                        result = hi
-                        needTranscode = true
-                    } else {
-                        throw e
+                if (platformResolved && platformResolved.url) {
+                    const mismatch = this.isQualityOverCap(platformResolved.quality, maxBitrate) ||
+                        (!!reqFmt && this.getSourceContainer(platformResolved.url, platformResolved.quality) !== reqFmt)
+                    if (global.lx.config['subsonic.enableDebug']) {
+                        subsonicLog.debug(`[Subsonic] stream cacheOnPlay: enabled=${global.lx.config['subsonic.cacheOnPlay']} user=${username} url=${String(platformResolved.url).slice(0, 90)}${platformResolved.selected ? ' selected=' + platformResolved.selected : ''}`)
                     }
-                } else {
-                    throw e
+                    // [修复] 00:00/00:00 时长回写：解析成功后若 musicInfo.interval 为空，尝试从 CDN URL 查询参数回填时长
+                    musicInfo = this.backfillIntervalFromUrl(musicInfo, id, platformResolved.url)
+                    this.scheduleDeliveryCache(musicInfo, platformResolved.url, quality, source, songmid, username, downloadLike)
+                    if (!mismatch || !transcodeEnabled) {
+                        safeRedirect(res, platformResolved.url)
+                        return
+                    }
+                    // 不匹配且开启转码 → 该平台音源作为顺位 6（平台转码输入）
                 }
             }
 
-            if (result && result.url) {
-                // [诊断] 打印缓存触发决策，便于排查 Subsonic 播放不缓存问题
-                if (global.lx.config['subsonic.enableDebug']) {
-                    subsonicLog.debug(`[Subsonic] stream cacheOnPlay: enabled=${global.lx.config['subsonic.cacheOnPlay']} user=${username} url=${String(result.url).slice(0, 90)}${result.selected ? ' selected=' + result.selected : ''}`)
-                }
-
-                // [修复] 00:00/00:00 时长回写：解析成功后若 musicInfo.interval 为空，
-                // 尝试从 CDN URL 的查询参数里提取时长（tx/wy 链接通常含 ?uin=...&ttime=秒数 或 ?total=毫秒），
-                // 回填到 onlineSongCache，让后续 getSong 能返回正确 duration。
-                if (!musicInfo.interval) {
-                    try {
-                        const urlObj = new URL(result.url)
-                        // 尝试各平台常见时长参数
-                        const rawSec = urlObj.searchParams.get('ttime')
-                            || urlObj.searchParams.get('total')
-                            || urlObj.searchParams.get('duration')
-                            || urlObj.searchParams.get('length')
-                        if (rawSec) {
-                            const sec = Number(rawSec)
-                            // ttime 是毫秒(>1000)，其余是秒
-                            const intervalSec = sec > 1000 ? Math.round(sec / 1000) : Math.round(sec)
-                            if (intervalSec > 0) {
-                                const updatedMusic = { ...musicInfo, interval: String(intervalSec) }
-                                this.cacheOnlineSong(updatedMusic)
-                                musicInfo = updatedMusic
-                                subsonicLog.debug(`[Subsonic] stream ${id}: 从 URL 参数回填时长 ${intervalSec}s`)
-                            }
-                        }
-                    } catch { /* URL 解析失败则跳过 */ }
-                }
-
-                // [修复] 播放/下载时触发服务器缓存保存：
-                // - 缓存键统一用「请求音质」(quality) 而非「回源实际音质」(result.quality)。
-                //   回源可能把 320k 降级成 192k；若按 result.quality 落盘，本地探测候选(由全局
-                //   subsonic.quality.priority 与请求音质组成)永远不含该实际音质，后续播放无法命中缓存。
-                //   改用请求音质作缓存键后，它天然落在探测候选内，「下载即缓存」才真正成立。
-                // - 下载(download)与 cacheOnPlay 相互独立；是否保存到服务器由 subsonic.saveDownload 控制，
-                //   关闭时仍把音频投递给客户端，但既不落 music、也不退回播放预缓存（避免「关了还写 cache」）。
-                // - 落盘的下载与可取消的「播放预缓存」分开管理：播放预缓存进 subsonicActiveTasks
-                //   单用户可取消槽(切歌自动 abort 上一首)，避免连切刷歌堆积带宽；下载缓存进独立任务，
-                //   否则连续下载第二首会中断第一首的落盘。
-                if (downloadLike) {
-                    if (saveDownload) {
-                        // 显式下载与播放缓存分开存放：按 Web 端下载语义写入 music 下载目录，
-                        // 而不是 cache 播放缓存目录，避免被缓存滚动清理误删、也便于备份侧区分。
-                        // 独立任务，强制落盘；不设 abort 槽位，确保批量连续下载每首都能完整写入
-                        void downloadAndCache(musicInfo, result.url, quality, username, undefined, true, true, true, {
-                            requestedSource: source,
-                            downloadSource: source,
-                            sourceName: source,
-                            // 用户显式下载视为明确留档：开启 openlist.onlyPlayed 时不受播放记录限制
-                            explicitDownload: true,
-                        }).catch((err: any) => {
-                            if (err?.message !== 'Aborted') {
-                                subsonicLog.error('[Subsonic] download cache failed:', err?.message || err)
-                            }
-                        })
-                    }
-                } else if (global.lx.config['subsonic.cacheOnPlay'] && username) {
-                    // 播放预缓存：可随切歌取消(避免连切刷歌堆积带宽)
-                    if (global.lx.config['subsonic.enableDebug']) {
-                        subsonicLog.debug(`[Subsonic] cacheOnPlay cache write triggered: user=${username} quality=${quality} (cacheOnPlay=${global.lx.config['subsonic.cacheOnPlay']})`)
-                    }
-                    const songKey = `${source}_${songmid}_${quality}`
-                    const previous = this.subsonicActiveTasks.get(username)
-                    if (previous && previous.songKey !== songKey) {
-                        subsonicLog.debug(`[Subsonic] User ${username} switched track, aborting previous background cache task: ${previous.songKey}`)
-                        previous.controller.abort()
-                    }
-
-                    const controller = new AbortController()
-                    this.subsonicActiveTasks.set(username, { songKey, controller })
-
-                    void downloadAndCache(musicInfo, result.url, quality, username, controller.signal, false, true, true, {
-                        requestedSource: source,
-                        downloadSource: source,
-                        sourceName: source,
-                    }).then(() => {
-                        subsonicLog.debug(`[Subsonic] cacheOnPlay: cache task done for ${musicInfo.id} (${quality})`)
-                    }).catch((err: any) => {
-                        if (err?.message !== 'Aborted') {
-                            subsonicLog.error('[Subsonic] cacheOnPlay failed:', err?.message || err)
-                        }
-                    }).finally(() => {
-                        if (this.subsonicActiveTasks.get(username)?.controller === controller) {
-                            this.subsonicActiveTasks.delete(username)
-                        }
-                    })
-                }
-                // 转码兜底:音质超限 或 格式不符 时,服务端拉源 -> ffmpeg 转码(降码率/换容器) -> 流式发给客户端
-                if (needTranscode) {
-                    const tcBitrate = maxBitrate === 0 ? 320 : maxBitrate
-                    await this.transcodeStream(req, res, result.url, tcBitrate, format, timeOffsetSec, reqFmt || undefined)
-                    return
-                }
-                safeRedirect(res, result.url)
-            } else {
+            if (!transcodeEnabled) {
+                if (platformError) throw platformError
                 return this.sendError(res, 0, 'Could not resolve music URL', format, 502)
             }
+
+            // ── 转码层：顺位 1~3 均无「直接可播」音源（或 timeOffset>0）──
+            const tcBitrate = maxBitrate === 0 ? 320 : maxBitrate
+            const cacheOutputCtx = username ? { musicInfo, quality, username } : undefined
+            const layers: Array<{ label: string, getUrl: () => Promise<string | null> }> = []
+            // [顺位 4] 本地缓存作为转码输入
+            layers.push({
+                label: 'cache',
+                getUrl: async () => {
+                    const hit = this.findLocalCacheInput(source, songmid, id, quality, maxBitrate, params, username)
+                    return hit ? hit.path : null
+                },
+            })
+            // [顺位 5] OpenList 备份作为转码输入（ffmpeg 直接拉直链）
+            layers.push({
+                label: 'openlist',
+                getUrl: async () => {
+                    if (!canUseOpenlist) return null
+                    const hit = await this.findOpenlistHit(musicInfo, source, songmid, id, quality, maxBitrate, params, username, true)
+                    return hit ? hit.url : null
+                },
+            })
+            // [顺位 6] 音乐平台作为转码输入
+            layers.push({
+                label: 'platform',
+                getUrl: async () => {
+                    if (platformResolved && platformResolved.url) return platformResolved.url
+                    if (!directAllowed) {
+                        // timeOffset>0：按请求上限解析，失败再退最高可用音质
+                        return await this.resolveTranscodeFallbackUrl(source, songmid, id, musicInfo, quality, maxBitrate, username)
+                    }
+                    if (platformError) {
+                        const hi = await this.resolveHighestQuality(source, songmid, id, musicInfo, username)
+                        return hi?.url || null
+                    }
+                    return null
+                },
+            })
+            await this.transcodeChain(req, res, layers, {
+                bitrate: tcBitrate,
+                timeOffsetSec,
+                formatOverride: reqFmt || undefined,
+                responseFormat: format,
+                cacheOutput: cacheOutputCtx,
+            })
+            return
         } catch (err: any) {
             return this.sendError(res, 0, err.message || 'Stream error', format, 502)
         }
@@ -6758,10 +6596,15 @@ class SubsonicHandler {
         }
     }
 
-    /**
+/**
      * 服务端流式转码:边从音源下载高码率,边经 ffmpeg 降到目标码率,实时转发给客户端。
      * 用于「音源无客户端请求的低音质」场景,既满足客户端低码率需求,又节省其下行流量。
      * 客户端断开时中止 ffmpeg 进程;ffmpeg 缺失则降级为 302 直链(避免播放失败)。
+     * [首块确认] 响应头延迟到 ffmpeg stdout 产出首块数据后才提交:ffmpeg 打开输入失败
+     * (如容器内静态二进制 DNS 解析失败)或提前退出时仍可改走回源降级 / 502,不再返回 200 空 body。
+     * @param fallback 可选:响应头尚未发出时调用,返回 true 表示已由下级接管响应(否则返回 502)
+     * @param cacheOutput 可选:开启「缓存转码产物」时,边转码边写临时文件,ffmpeg 正常结束后登记缓存并触发 OpenList 上传
+     * @returns true=本请求已处理(首块已发出 / 已降级 / 已返回错误);false=未处理
      */
     private async transcodeStream(
         req: http.IncomingMessage,
@@ -6771,7 +6614,9 @@ class SubsonicHandler {
         format: string,
         timeOffsetSec = 0,
         formatOverride?: string,
-    ): Promise<void> {
+        fallback?: () => Promise<boolean>,
+        cacheOutput?: { musicInfo: any; quality: string; username: string },
+    ): Promise<boolean> {
         const cfg = global.lx.config
         const targetFormat = String(formatOverride || cfg['subsonic.transcode.format'] || 'mp3').toLowerCase()
         const maxConcurrent = Math.max(1, Number(cfg['subsonic.transcode.maxConcurrent'] ?? 2) || 2)
@@ -6782,16 +6627,16 @@ class SubsonicHandler {
         if (!ok) {
             subsonicLog.warn(`[Subsonic] transcode enabled but ffmpeg unavailable, fallback 302 -> ${String(url).slice(0, 60)}`)
             safeRedirect(res, url)
-            return
+            return true
         }
 
-        if (req.destroyed || res.destroyed || res.writableEnded) return
+        if (req.destroyed || res.destroyed || res.writableEnded) return true
 
         const sem = getTranscodeSemaphore(maxConcurrent)
         await sem.acquire()
         if (req.destroyed || res.destroyed || res.writableEnded) {
             sem.release()
-            return
+            return true
         }
         subsonicLog.info(`[Subsonic] transcode start: target=${maxBitrate}k format=${targetFormat} url=${String(url).slice(0, 60)}`)
 
@@ -6809,28 +6654,538 @@ class SubsonicHandler {
                 : targetFormat === 'aac' ? 'audio/aac'
                     : 'application/octet-stream'
 
-        res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' })
+        // 结局通知:true=本请求已处理(首块已发出 / 已降级 / 已返回错误),false=未处理
+        let outcomeSettled = false
+        let resolveOutcome: (handled: boolean) => void = () => { /* noop */ }
+        const outcome = new Promise<boolean>((resolve) => { resolveOutcome = resolve })
+        const settleOutcome = (handled: boolean) => {
+            if (outcomeSettled) return
+            outcomeSettled = true
+            resolveOutcome(handled)
+        }
 
+        // stderr 始终保留尾部(失败日志必需,即使 subsonic.enableDebug=false 也不静默吞掉);debug 模式额外逐块输出
+        let stderrTail = ''
+        proc.stderr.on('data', (d: Buffer) => {
+            stderrTail = (stderrTail + d.toString()).slice(-TRANSCODE_STDERR_TAIL_MAX)
+            if (cfg['subsonic.enableDebug']) subsonicLog.debug(`[Subsonic][ffmpeg] ${d.toString().slice(0, 200)}`)
+        })
+
+        let settled = false // 已确定结局(首块已到 / 已失败 / 客户端已断开)
+        let started = false // 已提交 200 响应头
+        let clientGone = false
         let cleaned = false
+        let killedByUs = false
+        let aborted = false
+        let firstChunkTimer: ReturnType<typeof setTimeout> | null = null
+        const clearFirstTimer = () => {
+            if (firstChunkTimer) { clearTimeout(firstChunkTimer); firstChunkTimer = null }
+        }
+
+        // 转码产物缓存:仅当「缓存转码产物」开关生效(受 subsonic.cacheOnPlay 主开关约束)时启用。
+        // 边转码边写临时文件(不影响首块延迟),ffmpeg 正常结束(exit=0)后登记为本地缓存并触发 OpenList 上传。
+        let outStream: fs.WriteStream | null = null
+        let outTempPath = ''
+        let cacheOutputDone = false
+        const cacheCtx = cacheOutput && cacheOutput.username && this.isTranscodeCacheOutputEnabled() ? cacheOutput : null
+        const discardCacheOutput = () => {
+            if (cacheOutputDone) return
+            cacheOutputDone = true
+            try { if (outStream) outStream.destroy() } catch { /* ignore */ }
+            if (outTempPath) { try { fs.unlinkSync(outTempPath) } catch { /* ignore */ } }
+            outTempPath = ''
+        }
+        const finishCacheOutput = () => {
+            cacheOutputDone = true
+            const stream = outStream
+            const tempPath = outTempPath
+            outTempPath = ''
+            if (!stream || !tempPath || !cacheCtx) return
+            const ctx = cacheCtx
+            try {
+                stream.end(() => {
+                    try {
+                        const saved = saveTranscodedCacheFile(ctx.musicInfo, ctx.quality, ctx.username, tempPath, targetFormat)
+                        if (saved) subsonicLog.info(`[Subsonic] transcode output cached: ${saved.filename} (quality=${ctx.quality}, format=${targetFormat})`)
+                        else { try { fs.unlinkSync(tempPath) } catch { /* ignore */ } }
+                    } catch (e: any) {
+                        subsonicLog.warn(`[Subsonic] transcode output cache failed: ${e?.message || e}`)
+                        try { fs.unlinkSync(tempPath) } catch { /* ignore */ }
+                    }
+                })
+                stream.on('error', () => { try { fs.unlinkSync(tempPath) } catch { /* ignore */ } })
+            } catch {
+                try { fs.unlinkSync(tempPath) } catch { /* ignore */ }
+            }
+        }
+
         const cleanup = () => {
             if (cleaned) return
             cleaned = true
+            clearFirstTimer()
             sem.release()
+            killedByUs = true
             try { if (!proc.killed) proc.kill('SIGKILL') } catch { /* ignore */ }
         }
 
-        proc.stdout.pipe(res)
-        proc.on('error', () => {
-            cleanup()
-            subsonicLog.error(`[Subsonic] transcode ffmpeg error (url=${String(url).slice(0, 60)})`)
+        // 失败统一出口:响应头未发出 → 先由下级回源降级(fallback),无源可回返回 502;已发出 → 记录日志并断开响应
+        const failTranscode = async (reason: string, detail = '') => {
+            aborted = true
+            discardCacheOutput()
+            const stderrBrief = stderrTail.trim().slice(-800)
+            const suffix = `url=${String(url).slice(0, 60)}${stderrBrief ? ` | stderr: ${stderrBrief}` : ''}`
+            if (clientGone) {
+                subsonicLog.warn(`[Subsonic] transcode aborted by client (${reason}${detail ? ', ' + detail : ''}) ${suffix}`)
+                settleOutcome(true)
+                return
+            }
+            subsonicLog.error(`[Subsonic] transcode failed (${reason}${detail ? ', ' + detail : ''}) ${suffix}`)
+            if (res.headersSent || res.writableEnded) {
+                if (!res.writableEnded) { try { res.destroy() } catch { /* ignore */ } }
+                settleOutcome(true)
+                return
+            }
+            if (fallback) {
+                let handled = false
+                try { handled = await fallback() } catch { handled = false }
+                if (handled) {
+                    settleOutcome(true)
+                    return
+                }
+            }
+            try {
+                this.sendError(res, 0, `Transcode failed: ${reason}`, format, 502)
+            } catch {
+                try { if (!res.writableEnded) res.destroy() } catch { /* ignore */ }
+            }
+            settleOutcome(true)
+        }
+
+        // 首块数据到达后才提交响应头(200);此前任何失败都还能改状态码
+        const onFirstChunk = (chunk: Buffer) => {
+            if (settled) return
+            if (!chunk || chunk.length === 0) return
+            settled = true
+            started = true
+            clearFirstTimer()
+            proc.stdout.off('data', onFirstChunk)
+            if (res.destroyed || res.writableEnded) { cleanup(); settleOutcome(true); return }
+            if (cacheCtx && !outStream) {
+                try {
+                    const dir = getCacheDir(cacheCtx.username, false)
+                    const tmp = path.join(dir, `.lx-tc-${crypto.randomBytes(8).toString('hex')}.tmp`)
+                    outStream = fs.createWriteStream(tmp)
+                    outStream.on('error', () => { /* 缓存写入失败不影响播放 */ })
+                    outTempPath = tmp
+                } catch { outStream = null; outTempPath = '' }
+            }
+            const tee = (d: Buffer) => {
+                if (!outStream || outStream.writableEnded) return
+                try { outStream.write(d) } catch { /* ignore */ }
+            }
+            res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' })
+            res.write(chunk)
+            tee(chunk)
+            proc.stdout.on('data', tee)
+            proc.stdout.pipe(res)
+            settleOutcome(true)
+        }
+        proc.stdout.on('data', onFirstChunk)
+        proc.stdout.on('error', (err: any) => {
+            if (!settled) {
+                settled = true
+                cleanup()
+                void failTranscode('ffmpeg stdout error', err?.message || String(err))
+                return
+            }
+            if (started && !res.writableEnded) { try { res.destroy() } catch { /* ignore */ } }
         })
-        proc.on('close', () => cleanup())
+
+        proc.on('error', (err: any) => {
+            cleanup()
+            if (settled) return
+            settled = true
+            void failTranscode('ffmpeg spawn error', err?.message || String(err))
+        })
+        proc.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+            const wasKilled = killedByUs
+            const success = started && code === 0 && !aborted && !clientGone
+            if (success && outStream && outTempPath) finishCacheOutput()
+            if (!success && !cacheOutputDone) discardCacheOutput()
+            cleanup()
+            if (!settled) {
+                settled = true
+                void failTranscode('ffmpeg exited before output', `exit=${code}${signal ? ', signal=' + signal : ''}`)
+                return
+            }
+            if (started && !wasKilled && !clientGone && code !== 0) {
+                // 首块已发出后 ffmpeg 异常退出:数据不完整,记录并断开响应
+                subsonicLog.error(`[Subsonic] transcode aborted after start (exit=${code}${signal ? ', signal=' + signal : ''}) url=${String(url).slice(0, 60)} | stderr: ${stderrTail.trim().slice(-800)}`)
+                if (!res.writableEnded) { try { res.destroy() } catch { /* ignore */ } }
+            }
+        })
         // 客户端断开:中止转码,释放并发额度
-        req.on('close', () => cleanup())
-        if (cfg['subsonic.enableDebug']) {
-            proc.stderr.on('data', (d: Buffer) => subsonicLog.debug(`[Subsonic][ffmpeg] ${d.toString().slice(0, 200)}`))
+        const onClientAbort = () => {
+            if (!started || !res.writableFinished) aborted = true
+            if (!settled && !started) { clientGone = true; settled = true }
+            if (aborted && !cacheOutputDone) discardCacheOutput()
+            cleanup()
+            settleOutcome(true)
+        }
+        req.on('close', onClientAbort)
+        res.on('close', () => {
+            if (!started || !res.writableFinished) aborted = true
+            if (!res.writableFinished && !started) { clientGone = true; settled = true }
+            if (aborted && !cacheOutputDone) discardCacheOutput()
+            cleanup()
+            settleOutcome(true)
+        })
+
+        if (!settled) {
+            firstChunkTimer = setTimeout(() => {
+                if (settled) return
+                settled = true
+                cleanup()
+                void failTranscode('no first chunk in time', `timeout=${TRANSCODE_FIRST_CHUNK_TIMEOUT_MS}ms`)
+            }, TRANSCODE_FIRST_CHUNK_TIMEOUT_MS)
+            if (typeof firstChunkTimer.unref === 'function') firstChunkTimer.unref()
+        }
+
+        return outcome
+    }
+
+    /** 「缓存转码产物并上传 OpenList」是否生效：必须同时开启转码、播放缓存(subsonic.cacheOnPlay 主开关)与本开关 */
+    private isTranscodeCacheOutputEnabled(): boolean {
+        const cfg = global.lx.config
+        return cfg['subsonic.transcode.enabled'] === true && cfg['subsonic.cacheOnPlay'] === true && cfg['subsonic.transcode.cacheOutput'] === true
+    }
+
+    /** 解析歌曲元数据(失败/未命中时用 source/songmid/id 构造兜底对象)，供元数据补全与平台回源共用 */
+    private async resolveSongMetaOrDefault(username: string, id: string, source: string, songmid: string): Promise<any> {
+        try {
+            const hit = await this.resolveSongMeta(username, id)
+            if (hit?.music) return hit.music
+        } catch (e) {
+            this.logSourceError('resolveSongMeta', `stream ${id}`, e)
+        }
+        return { source, songmid, id, meta: { songId: songmid } }
+    }
+
+    /** 转码失败(响应头未发出)时把「回源直链」作为降级：命中则 302，返回 true 表示已接管响应 */
+    private makeTranscodeRedirectFallback(
+        res: http.ServerResponse,
+        resolveAlt: () => Promise<string | null>,
+    ): () => Promise<boolean> {
+        return async () => {
+            let alt: string | null = null
+            try { alt = await resolveAlt() } catch { alt = null }
+            if (alt && !res.headersSent && !res.destroyed && !res.writableEnded) {
+                subsonicLog.warn(`[Subsonic] transcode failed, fallback redirect -> ${String(alt).slice(0, 80)}`)
+                safeRedirect(res, alt)
+                return true
+            }
+            return false
+        }
+    }
+
+    /**
+     * 查找本地缓存作为转码输入（含超上限候选，见 getCacheProbeOrder(includeOverCap=true)）。
+     */
+    private findLocalCacheInput(
+        source: string, songmid: string, id: string,
+        quality: string, maxBitrate: number, params: URLSearchParams, username: string,
+    ): { path: string; filename: string; quality: string } | null {
+        const probe = this.getCacheProbeOrder(quality, maxBitrate, this.getRequestedAudioFormat(params), true)
+        for (const q of probe.qualities) {
+            const c = checkCache({ source, songmid, id, quality: q, exactQuality: true }, username, false)
+            if (c.exists && c.filename) {
+                return { path: c.path || c.filename, filename: c.filename, quality: c.quality || q }
+            }
+        }
+        return null
+    }
+
+    /**
+     * 查找 OpenList 备份文件（按 getCacheProbeOrder 候选顺序）。
+     * includeOverCap=false：仅直达可播候选（格式/码率符合）；true：含超上限候选（供转码层作输入）。
+     */
+    private async findOpenlistHit(
+        musicInfo: any, source: string, songmid: string, id: string,
+        quality: string, maxBitrate: number, params: URLSearchParams, username: string,
+        includeOverCap: boolean,
+    ): Promise<{ url: string; filename: string; quality: string } | null> {
+        const playbackSignal = AbortSignal.timeout(4000)
+        const cloudQualities = this.getCacheProbeOrder(
+            quality,
+            maxBitrate,
+            this.getRequestedAudioFormat(params),
+            includeOverCap,
+        ).qualities
+        for (const q of cloudQualities) {
+            for (const folder of ['cache', 'music'] as const) {
+                const openlistBase = getFileName(musicInfo, q, folder === 'music', username)
+                const openlistSubPath = (folder === 'music' && typeof getSubPath === 'function')
+                    ? getSubPath(musicInfo, q, true, username)
+                    : ''
+                const openlistTarget = openlistSubPath ? `${openlistSubPath}/${openlistBase}` : openlistBase
+                const hit = await resolveOpenlistCacheEntry(username, folder, openlistTarget, { id: musicInfo.id || id, source, quality: q }, playbackSignal)
+                if (hit) return hit
+            }
+        }
+        return null
+    }
+
+    /**
+     * 交付 OpenList 直链音频（不转码）：
+     *  - direct：302 直链（客户端直连，省服务器出向流量）；
+     *  - sign：先 Range 0-0 预检，明确不可读(401/403/404/HTML)才降级服务端代理；
+     *  - proxy：由服务端 fetch 流式转发（兼容不支持跳转的客户端）。
+     * 返回 true 表示已处理响应（含 416/已断开）；返回 false 表示响应头尚未发出即失败，调用方可继续回源。
+     */
+    private async deliverOpenlistStream(
+        req: http.IncomingMessage,
+        res: http.ServerResponse,
+        directUrl: string,
+        id: string,
+        method: string,
+    ): Promise<boolean> {
+        const delivery = (global.lx.config['subsonic.openlistDelivery'] as string) || 'direct'
+        let deliveryProxy = delivery === 'proxy'
+        if (delivery === 'sign') {
+            const probe = await probeAudioUrl(directUrl)
+            deliveryProxy = probe === 'invalid'
+            if (deliveryProxy) subsonicLog.warn(`[Subsonic] ${method} OpenList 直链预检失败，降级服务端代理: ${id}`)
+            else subsonicLog.debug(`[Subsonic] ${method} OpenList sign delivery probe=${probe} for ${id}`)
+        }
+        if (deliveryProxy) {
+            try {
+                const fwd: Record<string, string> = {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                }
+                if (req.headers.range) fwd['Range'] = String(req.headers.range)
+                // 超时只限制建立响应，不能在播放 30 秒后截断整首音频。
+                const controller = new AbortController()
+                const timer = setTimeout(() => controller.abort(), 30000)
+                const onDisconnect = () => controller.abort()
+                res.once('close', onDisconnect)
+                let upstream: Response
+                try {
+                    upstream = await fetch(directUrl, { headers: fwd, redirect: 'follow', signal: controller.signal })
+                } catch (e) {
+                    res.off('close', onDisconnect)
+                    throw e
+                } finally { clearTimeout(timer) }
+                if (req.headers.range && upstream.status !== 206 && upstream.status !== 416) {
+                    controller.abort()
+                    res.off('close', onDisconnect)
+                    throw new Error('OpenList 上游未响应 Range 请求')
+                }
+                if (upstream.status === 416) {
+                    controller.abort()
+                    res.off('close', onDisconnect)
+                    const cr = upstream.headers.get('content-range')
+                    res.writeHead(416, cr ? { 'Content-Range': cr } : {})
+                    res.end()
+                    return true
+                }
+                if (!upstream.ok) {
+                    controller.abort()
+                    res.off('close', onDisconnect)
+                    throw new Error('OpenList 上游返回 ' + upstream.status)
+                }
+                const outHeaders: Record<string, any> = { 'Accept-Ranges': 'bytes' }
+                const ct = upstream.headers.get('content-type'); if (ct) outHeaders['Content-Type'] = ct
+                const cl = upstream.headers.get('content-length'); if (cl) outHeaders['Content-Length'] = cl
+                const cr = upstream.headers.get('content-range'); if (cr) outHeaders['Content-Range'] = cr
+                res.writeHead(upstream.status, outHeaders)
+                if (upstream.body) {
+                    const rs = Readable.fromWeb(upstream.body as any)
+                    // 客户端断开或流出错时及时中止上游请求，避免悬挂
+                    const onClose = () => rs.destroy()
+                    res.on('close', onClose)
+                    try {
+                        await pipeline(rs, res)
+                    } catch (se: any) {
+                        subsonicLog.warn(`[Subsonic] ${method} proxy OpenList stream error for ${id}:`, se?.message || se)
+                    } finally {
+                        res.off('close', onClose)
+                        res.off('close', onDisconnect)
+                    }
+                } else {
+                    res.end(Buffer.from(await upstream.arrayBuffer()))
+                    res.off('close', onDisconnect)
+                }
+                subsonicLog.debug(`[Subsonic] ${method} proxied OpenList for ${id} (status ${upstream.status})`)
+                return true
+            } catch (e: any) {
+                subsonicLog.warn(`[Subsonic] ${method} proxy OpenList failed for ${id}:`, e?.message || e)
+                if (res.headersSent || res.destroyed) { res.destroy(); return true }
+                // 失败则继续走原回源逻辑
+                return false
+            }
         } else {
-            proc.stderr.resume() // 排空 stderr,避免子进程因管道满而阻塞
+            subsonicLog.debug(`[Subsonic] ${method} hit OpenList direct link for ${id}: ${directUrl.slice(0, 80)}`)
+            safeRedirect(res, directUrl)
+            return true
+        }
+    }
+
+    /**
+     * [修复] 00:00/00:00 时长回写：解析成功后若 musicInfo.interval 为空，
+     * 尝试从 CDN URL 的查询参数里提取时长（tx/wy 链接通常含 ?uin=...&ttime=秒数 或 ?total=毫秒）。
+     */
+    private backfillIntervalFromUrl(musicInfo: any, id: string, url: string): any {
+        if (musicInfo?.interval) return musicInfo
+        try {
+            const urlObj = new URL(url)
+            const rawSec = urlObj.searchParams.get('ttime')
+                || urlObj.searchParams.get('total')
+                || urlObj.searchParams.get('duration')
+                || urlObj.searchParams.get('length')
+            if (rawSec) {
+                const sec = Number(rawSec)
+                const intervalSec = sec > 1000 ? Math.round(sec / 1000) : Math.round(sec)
+                if (intervalSec > 0) {
+                    const updatedMusic = { ...musicInfo, interval: String(intervalSec) }
+                    this.cacheOnlineSong(updatedMusic)
+                    subsonicLog.debug(`[Subsonic] stream ${id}: 从 URL 参数回填时长 ${intervalSec}s`)
+                    return updatedMusic
+                }
+            }
+        } catch { /* URL 解析失败则跳过 */ }
+        return musicInfo
+    }
+
+    /** 转码失败后的回源降级:按客户端请求音质上限重新向音乐平台解析,失败再退回最高可用音质;无源可回返回 null */
+    private async resolveTranscodeFallbackUrl(
+        source: string, songmid: string, id: string, musicInfo: any,
+        quality: string, maxBitrate: number, username: string,
+    ): Promise<string | null> {
+        try {
+            const r = await this.resolveStreamUrl(source, songmid, id, musicInfo, quality, maxBitrate, username)
+            if (r?.url) return r.url
+        } catch { /* 继续尝试最高音质 */ }
+        try {
+            const hi = await this.resolveHighestQuality(source, songmid, id, musicInfo, username)
+            if (hi?.url) return hi.url
+        } catch { /* ignore */ }
+        return null
+    }
+
+    /**
+     * 转码层逐级回退：按「本地缓存 → OpenList 备份 → 音乐平台」顺序尝试各输入源。
+     * 某一级在首块前失败时，若响应头尚未发出则由下一级接管；全部失败返回 502（绝不返回 200 空 body）。
+     */
+    private async transcodeChain(
+        req: http.IncomingMessage,
+        res: http.ServerResponse,
+        layers: Array<{ label: string; getUrl: () => Promise<string | null> }>,
+        opts: {
+            bitrate: number
+            timeOffsetSec: number
+            formatOverride?: string
+            responseFormat: string
+            cacheOutput?: { musicInfo: any; quality: string; username: string }
+        },
+    ): Promise<void> {
+        const attempt = async (start: number): Promise<boolean> => {
+            for (let i = start; i < layers.length; i++) {
+                const layer = layers[i]
+                let inputUrl: string | null = null
+                try {
+                    inputUrl = await layer.getUrl()
+                } catch (e: any) {
+                    subsonicLog.debug(`[Subsonic] transcode input resolve failed (${layer.label}): ${e?.message || e}`)
+                    inputUrl = null
+                }
+                if (!inputUrl) continue
+                subsonicLog.info(`[Subsonic] transcode input (${layer.label}): ${String(inputUrl).slice(0, 60)}`)
+                let nextHandled = false
+                await this.transcodeStream(
+                    req, res, inputUrl, opts.bitrate, opts.responseFormat, opts.timeOffsetSec, opts.formatOverride,
+                    async () => {
+                        nextHandled = await attempt(i + 1)
+                        return nextHandled
+                    },
+                    opts.cacheOutput,
+                )
+                return nextHandled || res.headersSent || res.writableEnded || res.destroyed
+            }
+            return false
+        }
+        const handled = await attempt(0)
+        if (!handled && !res.headersSent && !res.writableEnded && !res.destroyed) {
+            this.sendError(res, 0, 'Transcode failed: no available source', opts.responseFormat, 502)
+        }
+    }
+
+    /**
+     * 播放/下载时触发服务器落盘缓存(复用既有 cacheOnPlay 预缓存 / saveDownload 显式下载)。
+     * 落盘后由 fileCache 的 fileCachedUploadListeners 通知 OpenList 模块按既有开关决定上传。
+     */
+    private scheduleDeliveryCache(
+        musicInfo: any,
+        url: string,
+        quality: string,
+        source: string,
+        songmid: string,
+        username: string,
+        downloadLike: boolean,
+    ): void {
+        // [修复] 播放/下载时触发服务器缓存保存：
+        // - 缓存键统一用「请求音质」(quality) 而非「回源实际音质」(result.quality)：回源可能把 320k 降级成 192k；
+        //   改用请求音质作缓存键后，它天然落在探测候选内，「下载即缓存」才真正成立。
+        // - 下载(download)与 cacheOnPlay 相互独立；是否保存到服务器由 subsonic.saveDownload 控制，
+        //   关闭时仍把音频投递给客户端，但既不落 music、也不退回播放预缓存（避免「关了还写 cache」）。
+        // - 落盘的下载与可取消的「播放预缓存」分开管理：播放预缓存进 subsonicActiveTasks
+        //   单用户可取消槽(切歌自动 abort 上一首)，下载缓存进独立任务。
+        if (downloadLike) {
+            if (global.lx.config['subsonic.saveDownload'] === true) {
+                // 显式下载与播放缓存分开存放：按 Web 端下载语义写入 music 下载目录，
+                // 独立任务，强制落盘；不设 abort 槽位，确保批量连续下载每首都能完整写入
+                void downloadAndCache(musicInfo, url, quality, username, undefined, true, true, true, {
+                    requestedSource: source,
+                    downloadSource: source,
+                    sourceName: source,
+                    explicitDownload: true,
+                }).catch((err: any) => {
+                    if (err?.message !== 'Aborted') {
+                        subsonicLog.error('[Subsonic] download cache failed:', err?.message || err)
+                    }
+                })
+            }
+            return
+        }
+        if (global.lx.config['subsonic.cacheOnPlay'] && username) {
+            // 播放预缓存：可随切歌取消(避免连切刷歌堆积带宽)
+            if (global.lx.config['subsonic.enableDebug']) {
+                subsonicLog.debug(`[Subsonic] cacheOnPlay cache write triggered: user=${username} quality=${quality} (cacheOnPlay=${global.lx.config['subsonic.cacheOnPlay']})`)
+            }
+            const songKey = `${source}_${songmid}_${quality}`
+            const previous = this.subsonicActiveTasks.get(username)
+            if (previous && previous.songKey !== songKey) {
+                subsonicLog.debug(`[Subsonic] User ${username} switched track, aborting previous background cache task: ${previous.songKey}`)
+                previous.controller.abort()
+            }
+
+            const controller = new AbortController()
+            this.subsonicActiveTasks.set(username, { songKey, controller })
+
+            void downloadAndCache(musicInfo, url, quality, username, controller.signal, false, true, true, {
+                requestedSource: source,
+                downloadSource: source,
+                sourceName: source,
+            }).then(() => {
+                subsonicLog.debug(`[Subsonic] cacheOnPlay: cache task done for ${musicInfo.id} (${quality})`)
+            }).catch((err: any) => {
+                if (err?.message !== 'Aborted') {
+                    subsonicLog.error('[Subsonic] cacheOnPlay failed:', err?.message || err)
+                }
+            }).finally(() => {
+                if (this.subsonicActiveTasks.get(username)?.controller === controller) {
+                    this.subsonicActiveTasks.delete(username)
+                }
+            })
         }
     }
 

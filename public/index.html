@@ -2022,6 +2022,20 @@
                                                 class="form-input config-input" value="2" />
                                         </div>
                                     </div>
+
+                                    <div class="config-toggle-row subsonic-item-card">
+                                        <div class="config-toggle-info">
+                                            <span class="config-toggle-label">缓存转码产物并上传 OpenList <button type="button"
+                                                    class="help-icon" aria-label="查看帮助说明"
+                                                    onclick="app.toggleHelp(this)"
+                                                    data-help="默认关闭。开启后转码时边转边写临时文件，ffmpeg 正常结束后登记为本地缓存，并按现有 OpenList 播放缓存规则上传，后续请求可直接命中缓存/OpenList 无需再次转码。仅在开启「播放时触发服务器缓存」时生效，主开关关闭时本项视为关闭。">?</button></span>
+                                            <span class="config-toggle-desc">需开启「播放时触发服务器缓存」；转码完成后缓存并按 OpenList 规则上传</span>
+                                        </div>
+                                        <label class="toggle-switch">
+                                            <input type="checkbox" name="subsonic.transcode.cacheOutput" />
+                                            <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                                        </label>
+                                    </div>
                                 </div>
                             </div>
 

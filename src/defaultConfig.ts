@@ -138,6 +138,7 @@ const config: LX.Config = {
   'subsonic.transcode.enabled': false, // 服务端转码总开关(需安装 ffmpeg);音源无客户端请求音质或格式不符时,降码率/转容器转发以省客户端流量
   'subsonic.transcode.format': 'mp3', // 转码目标格式: mp3 | opus | aac
   'subsonic.transcode.maxConcurrent': 2, // 转码并发上限,防 CPU 过载
+  'subsonic.transcode.cacheOutput': false, // 是否缓存转码产物(边转边写临时文件,完成后登记本地缓存并按 OpenList 规则上传;仅 subsonic.cacheOnPlay 开启时生效)
   'singer.sourcePriority': ['tx', 'wy'], // 歌手信息源优先级
   'artist.maxFetchPages': 20, // 歌手歌曲最大抓取页数
   'cache.namingPattern': 'simple', // 缓存命名规则

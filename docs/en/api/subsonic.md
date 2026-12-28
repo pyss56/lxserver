@@ -83,6 +83,7 @@ Which stations are returned is controlled by `subsonic.radioSource`: `shared` (d
 | `subsonic.transcode.enabled` | `false` | Enable server transcoding |
 | `subsonic.transcode.format` | `mp3` | Target format: `mp3`, `opus` or `aac` |
 | `subsonic.transcode.maxConcurrent` | `2` | Maximum concurrent transcodes |
+| `subsonic.transcode.cacheOutput` | `false` | Cache transcoded output (written to a temp file while streaming, registered as local cache and uploaded per OpenList rules); effective only when `subsonic.cacheOnPlay` is enabled |
 
 Transcoding requires available ffmpeg. `stream` / `download` can select transcoding based on client bitrate requirements; `timeOffset` is measured in seconds. OpenSubsonic `getTranscodeDecision` / `getTranscodeStream` provide decisions and signed parameters.
 

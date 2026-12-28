@@ -56,6 +56,7 @@
 - `subsonic.playCacheFirst` 开启：按请求音质和客户端码率上限查当前用户 music/cache。
 - 本地未命中，且 `subsonic.playCacheFirstUseOpenlist` 与后台 `openlist.playback.enable` 同时开启：查已登记 OpenList 文件；再未命中则在线解析。
 - 关闭缓存优先后，在线 ID 跳过本地及 OpenList。正常在线结果通过 302 交付；需要格式、码率或偏移转换且开启转码时，由服务器拉取并转码输出。
+- 选源优先级：无需转码即可播放绝对优先——本地缓存（格式/码率匹配）→ OpenList 备份（格式/码率匹配）→ 音乐平台（严格 ≤ maxBitrate 且容器匹配，直接拉取并按既有开关落盘缓存/上传 OpenList）；三者均无直接可播音源且开启 `subsonic.transcode.enabled` 时才进入转码层，按 本地缓存 → OpenList 备份 → 音乐平台 作为输入逐级回退，失败返回 502（不返回 200 空 body）。OpenList 命中但格式/码率不匹配时回落音乐平台，不拿不匹配文件直接转码。`subsonic.transcode.cacheOutput`（默认关闭，仅 `subsonic.cacheOnPlay` 开启时生效）控制是否把转码产物边转边写临时文件，完成后登记本地缓存并按既有 OpenList 规则上传。
 - 在线 ID 的歌词先查本地 LRC（cache/music 和已登记自定义曲库），再调用平台 SDK，返回文本或结构化时间行。
 
 `local_...` 本地曲库 ID 在另一入口处理：曲库包含当前位置的 cache/music 和启用的自定义目录，不依赖缓存优先开关。音频直接读文件或转码；缺失时报告错误，不悄悄替换为在线曲目。歌词依次读取相邻 LRC、内嵌歌词、已登记本地歌词，有平台关联时再在线获取。

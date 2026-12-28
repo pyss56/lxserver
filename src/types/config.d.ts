@@ -549,6 +549,13 @@ declare namespace LX {
     'subsonic.transcode.maxConcurrent'?: number
 
     /**
+     * 是否缓存转码产物文件 (默认 false)。
+     * 开启后边转码边写临时文件, ffmpeg 正常结束后登记为本地缓存并按既有 OpenList 规则上传
+     * (仅当 subsonic.cacheOnPlay 开启时生效，否则视为关闭)。
+     */
+    'subsonic.transcode.cacheOutput'?: boolean
+
+    /**
      * Subsonic 音质优选总开关 (默认 true)。关闭后 stream 仅做单次解析、不做优先级选择。
      */
     'subsonic.quality.enabled'?: boolean

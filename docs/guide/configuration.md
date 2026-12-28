@@ -113,6 +113,7 @@
 | `subsonic.transcode.enabled` | 是否启用 Subsonic 音频实时转码 |
 | `subsonic.transcode.format` | Subsonic 转码目标音频格式（如 `mp3`、`opus`） |
 | `subsonic.transcode.maxConcurrent` | Subsonic 同时执行的转码任务并发上限 |
+| `subsonic.transcode.cacheOutput` | 是否缓存转码产物（默认关闭）；仅在 `subsonic.cacheOnPlay` 开启时生效，完成后登记本地缓存并按 OpenList 规则上传 |
 | `cache.customNamingTemplate` | 系统默认自定义文件命名模板（`cache.namingPattern` 为 `custom` 时生效），默认 `{name} - {singer}` |
 | `cache.downloadDirTemplate` | 系统默认下载保存子目录模板（如 `{singer}/{albumName}`），**仅作用于下载目录 `music/`**，不影响临时播放缓存 `cache/`，留空不分子目录 |
 | `cache.platformTemplates` | 系统默认按音乐平台（`tx`/`wy`/`kg`/`kw`/`mg`/`local`）独立覆盖的命名与目录模板，未单独配置的用户自动继承系统默认 |
